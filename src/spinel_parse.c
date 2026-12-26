@@ -3849,6 +3849,16 @@ static void sp_build_disp_spans(const pm_parser_t *parser, int fid) {
   }
 }
 
+/* An absolute path: one from the root, or on Windows one from a drive
+   ("C:/..." or "C:\..."), which File.expand_path and __dir__ answer there. */
+static int sp_path_absolute(const char *p) {
+#ifdef _WIN32
+  if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && (p[2] == '/' || p[2] == '\\'))
+    return 1;
+#endif
+  return p[0] == '/';
+}
+
 /* Lexically collapse "." and ".." path segments, like File.expand_path,
    without touching the filesystem. require_relative targets are formed as
    `dir + "/" + rel_path` and then have ".rb" appended; a rel_path ending in
@@ -3995,7 +4005,7 @@ static int sp_load_dir_arg(const pm_parser_t *pp, const pm_node_t *arg, const ch
   ev.parser = pp;
   ev.dir = dir;
   Mv v;
-  int ok = pev_eval(&ev, (pm_node_t *)arg, &v) && v.k == MV_STR && v.s[0] == '/';
+  int ok = pev_eval(&ev, (pm_node_t *)arg, &v) && v.k == MV_STR && sp_path_absolute(v.s);
   struct stat st;
   *real = ok ? realpath(v.s, NULL) : NULL;
   if (*real && !(stat(*real, &st) == 0 && S_ISDIR(st.st_mode))) { free(*real); *real = NULL; }
@@ -4713,7 +4723,8 @@ static void sp_load_rel_path(const SpLoadGraph *g, int from, const char *path, c
   char *dir = strdup(g->file[from]), *sl = dir ? strrchr(dir, '/') : NULL;
   if (!dir) { fprintf(stderr, "spinel_parse: out of memory\n"); exit(1); }
   if (sl) *sl = 0;
-  snprintf(out, cap, path[0] == '/' ? "%s%s" : "%s/%s", path[0] == '/' ? "" : dir, path);
+  int abs = sp_path_absolute(path);
+  snprintf(out, cap, abs ? "%s%s" : "%s/%s", abs ? "" : dir, path);
   free(dir);
   sp_normalize_dots(out);
 }
@@ -4786,7 +4797,7 @@ static int sp_load_resolve(SpLoadGraph *g, int from, const char *method, const c
   int rel = force_rel || (method && strcmp(method, "require_relative") == 0), to = -1;
   /* (an absolute path is the file it names, not a feature: no directory of
      the load path goes before it) */
-  int how = sp_load_target(g, from, rel || path[0] == '/', path, &to);
+  int how = sp_load_target(g, from, rel || sp_path_absolute(path), path, &to);
   sp_load_edge(&g->edge, &g->nedge, &g->edgecap, from, line, !rel, path, how, to);
   return g->nedge - 1;
 }
@@ -5958,7 +5969,7 @@ static void sp_graph_attach_parsed(SpLoadGraph *g, int f, SpGraphFile *pre) {
 static int sp_load_parses(SpLoadGraph *g, int from, const char *path, SpGraphFile **pre_out) {
   char found[1024];
   int tier;
-  if (!sp_load_find(g, from, path[0] == '/', path, found, sizeof found, &tier)) return 1;
+  if (!sp_load_find(g, from, sp_path_absolute(path), path, found, sizeof found, &tier)) return 1;
   char *canon = sp_canonical_path(found);
   int existing = -1;
   for (int i = 0; i < g->nfile; i++) {
@@ -6558,7 +6569,7 @@ static int sp_graph_computed(SpSiteWalk *w, const pm_call_node_t *n, const char 
   const char *one = NULL;
   for (int i = 0; i < kv.n && !bad; i++) {
     const char *p = kv.v[i];
-    rel = beside || !plain || p[0] == '/';
+    rel = beside || !plain || sp_path_absolute(p);
     int f = -1, how = SP_LOAD_NONE;
     /* (a path beside the file is looked up only where the file is: the
        features a require names are noted as it resolves) */
@@ -6606,7 +6617,7 @@ static int sp_graph_computed(SpSiteWalk *w, const pm_call_node_t *n, const char 
       names.v[k] = NULL;
       const char *path = kv.v[0];   /* (one path is known, or there is no registration) */
       edge->auto_file[k] = -1;
-      sp_load_target(g, w->f, path[0] == '/', path, &edge->auto_file[k]);
+      sp_load_target(g, w->f, sp_path_absolute(path), path, &edge->auto_file[k]);
       edge->auto_path[k] = strdup(path);
       if (!edge->auto_path[k]) { fprintf(stderr, "spinel_parse: out of memory\n"); exit(1); }
     }
