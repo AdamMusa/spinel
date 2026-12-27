@@ -51,6 +51,10 @@ typedef struct {
   PkName *names;            /* method scopes by name, sorted */
   int *ef, *et, *es, ne, cap;   /* edges: from, to, the call node that makes it */
   unsigned char *ew;        /* the edge comes from a boxed dispatch its class facts do not bound */
+  unsigned char *ebk;       /* the edge runs a proc the function's own &block holds: it makes the function
+                               transformable when that proc parks, but not its callers (they have their own edge to
+                               the block they hand it) */
+  int cur_bk;
   int cur_wide;             /* (set while pk_targets' fallback answer is being added) */
   unsigned char *seed;      /* [nv] holds a park point */
   int *seed_site;           /* [nv] one of them */
@@ -65,6 +69,10 @@ typedef struct {
   unsigned char *pool;
   int pf_changed;
   int *tbuf, tcap;          /* pk_targets' answer */
+  int *stamp, stamp_cap, stamp_gen;   /* per call node, for counting sites once */
+  int *pf_src;               /* [ns] the source scope a proc-form clone is emitted from, else -1 */
+  int *poly_call, npoly_call, cpoly_call;   /* boxed .call sites (P2: inline Proc arm)
+  */
   long narrowed, wide;       /* calls whose targets were narrowed by class facts, and left at every method of the name */
 } PK;
 
@@ -75,8 +83,9 @@ static void pk_edge(PK *p, int from, int to, int site) {
     p->et = sp_xrealloc(p->et, sizeof(int) * (size_t)p->cap);
     p->es = sp_xrealloc(p->es, sizeof(int) * (size_t)p->cap);
     p->ew = sp_xrealloc(p->ew, (size_t)p->cap);
+    p->ebk = sp_xrealloc(p->ebk, (size_t)p->cap);
   }
-  p->ef[p->ne] = from; p->et[p->ne] = to; p->es[p->ne] = site; p->ew[p->ne] = (unsigned char)p->cur_wide; p->ne++;
+  p->ef[p->ne] = from; p->et[p->ne] = to; p->es[p->ne] = site; p->ew[p->ne] = (unsigned char)p->cur_wide; p->ebk[p->ne] = (unsigned char)p->cur_bk; p->ne++;
 }
 
 static void pk_opaque(PK *p, int site, int owner, int kind, int arg, const char *why) {
@@ -141,6 +150,8 @@ static const char *pk_literal_arg0(const NodeTable *nt, int call) {
 /* What runs a block literal on call `call`: spliced into its caller
    (PK_NONE), a proc the program calls (PK_PROC), a fiber body (PK_FIBER),
    a thread's or another stack's body (PK_ASIDE), or runtime C (PK_RUNTIME) */
+static int pk_targets(PK *p, int n);
+static int pk_scope_is_fn(Compiler *c, int s);
 static int pk_block_kind(PK *p, int call, int blk) {
   Compiler *c = p->c;
   const NodeTable *nt = p->nt;
@@ -155,7 +166,16 @@ static int pk_block_kind(PK *p, int call, int blk) {
   if (rc && sp_streq(rc, "Proc") && sp_streq(nm, "new")) return PK_PROC;
   if (recv < 0 && (sp_streq(nm, "trap") || sp_streq(nm, "at_exit"))) return PK_ASIDE;
   if (rc && sp_streq(rc, "Signal") && sp_streq(nm, "trap")) return PK_ASIDE;
-  if (!a_block_is_lifted(c, call)) return PK_NONE;
+  if (!a_block_is_lifted(c, call)) {
+    /* (codegen also lifts a literal block for a target it keeps as a function of its own that takes &blk, or a
+       proc-form clone a boxed dispatch reaches) */
+    int nt2 = pk_targets(p, call);
+    for (int i = 0; i < nt2; i++) {
+      const Scope *m = &c->scopes[p->tbuf[i]];
+      if (m->is_proc_form || (m->blk_param && m->blk_param[0] && pk_scope_is_fn(c, p->tbuf[i]))) return PK_PROC;
+    }
+    return PK_NONE;
+  }
   int tg[CPT_MAX];
   if (cplan_entries(c, call, tg, CPT_MAX) != 0) return PK_PROC;   /* (CPT_UNKNOWN: program methods may take it) */
   if (recv >= 0 && is_method_block_call(nm)) return PK_PROC;
@@ -227,7 +247,11 @@ static void pk_label(PK *p, int v, char *buf, size_t cap) {
 }
 
 static int pk_is_fn_node(PK *p, int v) {
-  if (v < p->ns) return p->c->scopes[v].reachable && pk_scope_is_fn(p->c, v);
+  if (v < p->ns) {
+    /* (a proc-form clone is emitted when its source is reached: Scope.reachable is the source's) */
+    int live = p->c->scopes[v].reachable || (p->pf_src && p->pf_src[v] >= 0 && p->c->scopes[p->pf_src[v]].reachable);
+    return live && pk_scope_is_fn(p->c, v);
+  }
   return v < p->procs;   /* a lifted block */
 }
 
@@ -281,6 +305,32 @@ static int pk_set_add(PK *p, int v, int b) {
   return 1;
 }
 
+
+static int pk_container_read(const char *nm) {
+  static const char *const names[] = { "[]", "fetch", "first", "last", "dig", "sample", "pop", "shift", "min", "max",
+                                        "find", "detect", "at", "values_at", "slice", NULL };
+  if (!nm) return 0;
+  for (int i = 0; names[i]; i++) if (sp_streq(nm, names[i])) return 1;
+  return 0;
+}
+static int pk_container_write(const char *nm) {
+  static const char *const names[] = { "<<", "push", "append", "unshift", "prepend", "insert", "[]=", "store", "add",
+                                        "concat", "replace", NULL };
+  if (!nm) return 0;
+  for (int i = 0; names[i]; i++) if (sp_streq(nm, names[i])) return 1;
+  return 0;
+}
+static int pk_container_iter(const char *nm) {
+  static const char *const names[] = { "each", "each_value", "each_pair", "each_with_index", "map", "select", "filter",
+                                        "reject", "find", "detect", "any?", "all?", "none?", "each_with_object", "filter_map",
+                                        "flat_map", "reverse_each", "sort_by", "min_by", "max_by", "sum", "count", "group_by",
+                                        "partition", "inject", "reduce", "collect", "each_entry", NULL };
+  if (!nm) return 0;
+  for (int i = 0; names[i]; i++) if (sp_streq(nm, names[i])) return 1;
+  return 0;
+}
+static PkSrc pk_src(PK *p, int n);
+
 /* The procs node n's value may be */
 static PkSrc pk_src(PK *p, int n) {
   const NodeTable *nt = p->nt;
@@ -295,6 +345,17 @@ static PkSrc pk_src(PK *p, int n) {
   }
   if (k == NK_LocalVariableReadNode) { r.kind = SRC_VAR; r.v = pk_var(p, 'L', c->nscope[n], nt_str(nt, n, "name")); return r; }
   if (k == NK_InstanceVariableReadNode) { r.kind = SRC_VAR; r.v = pk_var(p, 'I', 0, nt_str(nt, n, "name")); return r; }
+  if (k == NK_GlobalVariableReadNode) { r.kind = SRC_VAR; r.v = pk_var(p, 'G', 0, nt_str(nt, n, "name")); return r; }
+  if (k == NK_ClassVariableReadNode) { r.kind = SRC_VAR; r.v = pk_var(p, 'C', 0, nt_str(nt, n, "name")); return r; }
+  if (k == NK_ConstantReadNode || k == NK_ConstantPathNode) {
+    const char *cn = nt_str(nt, n, "name");
+    if (cn) { r.kind = SRC_VAR; r.v = pk_var(p, 'K', 0, cn); return r; }
+  }
+  /* an element read from a tracked container: v[i], v.fetch(k), v.first, ... */
+  if (k == NK_CallNode && pk_container_read(nt_str(nt, n, "name"))) {
+    PkSrc cs = pk_src(p, nt_ref(nt, n, "receiver"));
+    if (cs.kind == SRC_VAR) { r.kind = SRC_VAR; r.v = pk_var(p, 'E', cs.v, ""); return r; }
+  }
   if (k == NK_LambdaNode && p->blk_of[n] >= 0) { r.kind = SRC_BLOCK; r.v = p->blk_of[n]; return r; }
   if (k == NK_CallNode) {
     const char *nm = nt_str(nt, n, "name");
@@ -305,7 +366,7 @@ static PkSrc pk_src(PK *p, int n) {
       r.kind = SRC_BLOCK; r.v = p->blk_of[blk]; return r;
     }
   }
-  if (k == NK_CallNode || k == NK_ConstantReadNode || k == NK_GlobalVariableReadNode || k == NK_ClassVariableReadNode ||
+  if (k == NK_CallNode ||
       k == NK_IfNode || k == NK_OrNode || k == NK_AndNode || k == NK_YieldNode) {
     if (infer_type(c, n) == TY_PROC) r.kind = SRC_UNK;
   }
@@ -332,7 +393,20 @@ static void pk_escape(PK *p, PkSrc s) {
    class facts), or where that is not listed, every method of the names it
    is bound by that the receiver's class facts do not rule out
    (cplan_value_may_reach). In p->tbuf; the count, 0 for a builtin's call. */
+static int pk_targets_raw(PK *p, int n);
+/* A dispatch over several yielding methods (spliced where one is called alone) calls their proc-form clones, with
+   the block lifted (emit_inline_call_x): those clones are the targets. */
 static int pk_targets(PK *p, int n) {
+  int cnt = pk_targets_raw(p, n);
+  if (cnt > 1 && nt_kind(p->nt, n) == NK_CallNode && nt_ref(p->nt, n, "block") >= 0)
+    for (int i = 0; i < cnt; i++) {
+      const Scope *m = &p->c->scopes[p->tbuf[i]];
+      int pc = pk_scope_is_fn(p->c, p->tbuf[i]) ? -1 : comp_scope_pf_clone(p->c, m);
+      if (pc >= 0 && pc < p->ns) p->tbuf[i] = pc;
+    }
+  return cnt;
+}
+static int pk_targets_raw(PK *p, int n) {
   if (p->tcap < CPT_MAX) { p->tcap = CPT_MAX * 4; p->tbuf = sp_xrealloc(p->tbuf, sizeof(int) * (size_t)p->tcap); }
   int cnt = cplan_emitted_targets(p->c, n, p->tbuf, CPT_MAX);
   p->cur_wide = 0;
@@ -360,6 +434,7 @@ static int pk_call_targets(PK *p, int n, int *tg, int cap) {
 }
 
 /* Is the proc-valued node n consumed where the flow follows it? */
+static int pk_followed(PK *p, int n);
 static int pk_followed(PK *p, int n) {
   const NodeTable *nt = p->nt;
   int q = p->par[n];
@@ -367,11 +442,43 @@ static int pk_followed(PK *p, int n) {
   NodeKind qk = nt_kind(nt, q);
   if (qk == NK_ParenthesesNode) return 1;   /* (its value is the parentheses', followed there) */
   if (qk == NK_LocalVariableWriteNode || qk == NK_InstanceVariableWriteNode ||
-      qk == NK_LocalVariableOrWriteNode || qk == NK_InstanceVariableOrWriteNode) return nt_ref(nt, q, "value") == n;
+      qk == NK_LocalVariableOrWriteNode || qk == NK_InstanceVariableOrWriteNode ||
+      qk == NK_GlobalVariableWriteNode || qk == NK_GlobalVariableOrWriteNode ||
+      qk == NK_ClassVariableWriteNode || qk == NK_ClassVariableOrWriteNode ||
+      qk == NK_ConstantWriteNode || qk == NK_ConstantOrWriteNode || qk == NK_ConstantPathWriteNode)
+    return nt_ref(nt, q, "value") == n;
+  /* an element of a literal container that is itself stored in a tracked place */
+  if (qk == NK_ArrayNode || qk == NK_AssocNode || qk == NK_HashNode || qk == NK_KeywordHashNode) {
+    int lit = q;
+    while (lit >= 0 && (nt_kind(nt, lit) == NK_AssocNode || nt_kind(nt, lit) == NK_HashNode ||
+                        nt_kind(nt, lit) == NK_ArrayNode || nt_kind(nt, lit) == NK_KeywordHashNode)) {
+      if (nt_kind(nt, lit) == NK_AssocNode && nt_ref(nt, lit, "key") == n) return 1;   /* (a key) */
+      int up = p->par[lit];
+      if (up < 0) return 0;
+      NodeKind uk = nt_kind(nt, up);
+      if (uk == NK_ArrayNode || uk == NK_HashNode || uk == NK_AssocNode || uk == NK_KeywordHashNode) { lit = up; continue; }
+      return pk_followed(p, lit);
+    }
+    return 0;
+  }
   if (qk == NK_CallNode && nt_ref(nt, q, "receiver") == n) return 1;   /* a method of the proc's own: call, arity */
   if (qk == NK_ArgumentsNode || qk == NK_BlockArgumentNode) {
     int call = qk == NK_ArgumentsNode ? p->par[q] : p->par[q];
     if (call < 0 || nt_kind(nt, call) != NK_CallNode) return 0;
+    /* stored into a tracked container */
+    if (qk == NK_ArgumentsNode && pk_container_write(nt_str(nt, call, "name")) && pk_src(p, nt_ref(nt, call, "receiver")).kind == SRC_VAR)
+      return 1;
+    /* a block handed to a builtin that runs it there and then (each(&b), instance_eval(&b)): consumed, and
+       checked as that call's own opaque edge; only builtins that keep it let it escape */
+    if (qk == NK_BlockArgumentNode) {
+      const char *cn = nt_str(nt, call, "name");
+      int tg0[CPT_MAX];
+      if (cn && pk_call_targets(p, call, tg0, CPT_MAX) == 0 &&
+          !(sp_streq(cn, "define_method") || sp_streq(cn, "define_singleton_method") || sp_streq(cn, "new") ||
+            sp_streq(cn, "at_exit") || sp_streq(cn, "trap") || sp_streq(cn, "proc") || sp_streq(cn, "lambda") ||
+            sp_streq(cn, "define_finalizer") || sp_streq(cn, "to_enum") || sp_streq(cn, "enum_for")))
+        return 1;
+    }
     int tg[CPT_MAX];
     return pk_call_targets(p, call, tg, CPT_MAX) > 0;
   }
@@ -382,6 +489,19 @@ static int pk_followed(PK *p, int n) {
   }
   if (qk == NK_IfNode || qk == NK_UnlessNode || qk == NK_WhileNode || qk == NK_UntilNode)
     return nt_ref(nt, q, "predicate") == n;
+  /* a truth test: `if blk || x`, `blk && x` as a condition */
+  if (qk == NK_OrNode || qk == NK_AndNode) {
+    int top = q;
+    while (p->par[top] >= 0 && (nt_kind(nt, p->par[top]) == NK_OrNode || nt_kind(nt, p->par[top]) == NK_AndNode ||
+                                nt_kind(nt, p->par[top]) == NK_ParenthesesNode))
+      top = p->par[top];
+    int up = p->par[top];
+    if (up < 0) return 0;
+    NodeKind uk = nt_kind(nt, up);
+    if ((uk == NK_IfNode || uk == NK_UnlessNode || uk == NK_WhileNode || uk == NK_UntilNode) && nt_ref(nt, up, "predicate") == top) return 1;
+    if (qk == NK_AndNode && nt_ref(nt, q, "left") == n) return 1;   /* (blk && ...: only tested) */
+    return 0;
+  }
   return 0;
 }
 
@@ -410,7 +530,70 @@ static void pk_procflow(PK *p) {
         PkSrc s = pk_src(p, nt_ref(nt, n, "value"));
         if (s.kind) pk_flow(p, pk_var(p, 'I', 0, nt_str(nt, n, "name")), s);
       }
+      else if (k == NK_GlobalVariableWriteNode || k == NK_GlobalVariableOrWriteNode) {
+        PkSrc s = pk_src(p, nt_ref(nt, n, "value"));
+        if (s.kind) pk_flow(p, pk_var(p, 'G', 0, nt_str(nt, n, "name")), s);
+      }
+      else if (k == NK_ClassVariableWriteNode || k == NK_ClassVariableOrWriteNode) {
+        PkSrc s = pk_src(p, nt_ref(nt, n, "value"));
+        if (s.kind) pk_flow(p, pk_var(p, 'C', 0, nt_str(nt, n, "name")), s);
+      }
+      else if (k == NK_ConstantWriteNode || k == NK_ConstantOrWriteNode || k == NK_ConstantPathWriteNode) {
+        PkSrc s = pk_src(p, nt_ref(nt, n, "value"));
+        const char *cn = nt_str(nt, n, "name");
+        if (!cn && k == NK_ConstantPathWriteNode) cn = nt_str(nt, nt_ref(nt, n, "target"), "name");
+        if (s.kind && cn) pk_flow(p, pk_var(p, 'K', 0, cn), s);
+      }
+      /* a literal container stored in a tracked place: its elements are the place's elements */
+      if (k == NK_ArrayNode || k == NK_HashNode || k == NK_KeywordHashNode) {
+        int top = n;
+        while (p->par[top] >= 0 && (nt_kind(nt, p->par[top]) == NK_ArrayNode || nt_kind(nt, p->par[top]) == NK_HashNode ||
+                                    nt_kind(nt, p->par[top]) == NK_AssocNode || nt_kind(nt, p->par[top]) == NK_KeywordHashNode))
+          top = p->par[top];
+        int w = p->par[top], target = -1;
+        if (w >= 0 && nt_ref(nt, w, "value") == top) {
+          NodeKind wk = nt_kind(nt, w);
+          const char *wn = nt_str(nt, w, "name");
+          if (wk == NK_LocalVariableWriteNode || wk == NK_LocalVariableOrWriteNode) target = pk_var(p, 'L', c->nscope[w], wn);
+          else if (wk == NK_InstanceVariableWriteNode || wk == NK_InstanceVariableOrWriteNode) target = pk_var(p, 'I', 0, wn);
+          else if (wk == NK_GlobalVariableWriteNode || wk == NK_GlobalVariableOrWriteNode) target = pk_var(p, 'G', 0, wn);
+          else if (wk == NK_ClassVariableWriteNode || wk == NK_ClassVariableOrWriteNode) target = pk_var(p, 'C', 0, wn);
+          else if ((wk == NK_ConstantWriteNode || wk == NK_ConstantOrWriteNode) && wn) target = pk_var(p, 'K', 0, wn);
+        }
+        if (target >= 0) {
+          int ev = pk_var(p, 'E', target, "");
+          int ec = 0;
+          const int *el = nt_arr(nt, n, k == NK_ArrayNode ? "elements" : "elements", &ec);
+          for (int i = 0; i < ec; i++) {
+            int e = el[i];
+            if (nt_kind(nt, e) == NK_AssocNode) e = nt_ref(nt, e, "value");
+            PkSrc s = pk_src(p, e);
+            if (s.kind) pk_flow(p, ev, s);
+          }
+        }
+      }
       else if (k == NK_CallNode) {
+        const char *cnm = nt_str(nt, n, "name");
+        PkSrc rs = pk_src(p, nt_ref(nt, n, "receiver"));
+        if (rs.kind == SRC_VAR && pk_container_write(cnm)) {
+          int a2 = nt_ref(nt, n, "arguments"), ac2 = 0;
+          const int *av2 = a2 >= 0 ? nt_arr(nt, a2, "arguments", &ac2) : NULL;
+          for (int i = 0; i < ac2; i++) { PkSrc s = pk_src(p, av2[i]); if (s.kind) pk_flow(p, pk_var(p, 'E', rs.v, ""), s); }
+        }
+        /* iterating a tracked container: the block's parameters are its elements */
+        int ib = nt_ref(nt, n, "block");
+        if (rs.kind == SRC_VAR && ib >= 0 && nt_kind(nt, ib) == NK_BlockNode && pk_container_iter(cnm)) {
+          int ev = pk_var(p, 'E', rs.v, "");
+          if (p->vn[ev] || p->vunk[ev]) {
+            int bp = nt_ref(nt, ib, "parameters"), pp = bp >= 0 ? nt_ref(nt, bp, "parameters") : -1, rc2 = 0;
+            const int *req = pp >= 0 ? nt_arr(nt, pp, "requireds", &rc2) : NULL;
+            PkSrc es = { SRC_VAR, ev };
+            for (int i = 0; i < rc2; i++) {
+              const char *pn = nt_str(nt, req[i], "name");
+              if (pn) pk_flow(p, pk_var(p, 'L', c->nscope[ib], pn), es);
+            }
+          }
+        }
         int tg[CPT_MAX], cnt = -1;
         int args = nt_ref(nt, n, "arguments"), argc = 0, blk = nt_ref(nt, n, "block");
         const int *av = args >= 0 ? nt_arr(nt, args, "arguments", &argc) : NULL;
@@ -428,19 +611,39 @@ static void pk_procflow(PK *p) {
             PkSrc s = { SRC_NONE, 0 };
             if (nt_kind(nt, blk) == NK_BlockNode) { if (p->blk_of[blk] >= 0) { s.kind = SRC_BLOCK; s.v = p->blk_of[blk]; } }
             else s = pk_src(p, nt_ref(nt, blk, "expression"));
-            if (s.kind) pk_flow(p, pk_var(p, 'L', tg[t], m->blk_param), s);
+            if (s.kind) {
+              pk_flow(p, pk_var(p, 'L', tg[t], m->blk_param), s);
+              int src0 = p->pf_src ? p->pf_src[tg[t]] : -1;
+              if (src0 >= 0 && c->scopes[src0].blk_param && c->scopes[src0].blk_param[0])
+                pk_flow(p, pk_var(p, 'L', src0, c->scopes[src0].blk_param), s);
+            }
           }
         }
       }
     esc:
       /* a proc that goes where the flow does not follow joins the pool */
-      if (k == NK_LocalVariableReadNode || k == NK_InstanceVariableReadNode || k == NK_LambdaNode || k == NK_CallNode) {
+      if (k == NK_LocalVariableReadNode || k == NK_InstanceVariableReadNode || k == NK_LambdaNode || k == NK_CallNode ||
+          k == NK_GlobalVariableReadNode || k == NK_ClassVariableReadNode || k == NK_ConstantReadNode || k == NK_ConstantPathNode) {
         PkSrc s = pk_src(p, n);
-        if ((s.kind == SRC_VAR && p->vn[s.v] > 0) || s.kind == SRC_BLOCK) if (!pk_followed(p, n)) pk_escape(p, s);
+        if ((s.kind == SRC_VAR && p->vn[s.v] > 0) || s.kind == SRC_BLOCK) if (!pk_followed(p, n)) {
+          if (getenv("SPINEL_PARK_DEBUG") && round == 0) {
+            int q2 = p->par[n];
+            fprintf(stderr, "park-escape: line %d kind %d parent kind %d (%s)\n", (int)nt_int(nt, n, "node_line", 0), (int)k,
+                    q2 >= 0 ? (int)nt_kind(nt, q2) : -1, nt_file_path(nt, (int)nt_int(nt, n, "node_file", 0)) ? nt_file_path(nt, (int)nt_int(nt, n, "node_file", 0)) : "?");
+          }
+          pk_escape(p, s);
+        }
       }
     }
     if (!p->pf_changed) break;
   }
+  if (getenv("SPINEL_PARK_DEBUG"))
+    for (int v = 0; v < p->nvar; v++) {
+      if (!p->vn[v] && !p->vunk[v]) continue;
+      fprintf(stderr, "park-flow: %s%s:", p->vkey[v], p->vunk[v] ? " (+unknown)" : "");
+      for (int i = 0; i < p->vn[v]; i++) fprintf(stderr, " b%d@%d", p->vset[v][i], (int)nt_int(nt, p->blk_node[p->vset[v][i]], "node_line", 0));
+      fprintf(stderr, "\n");
+    }
   /* a lifted proc literal no tracked place received: its call went where the flow does not follow */
   unsigned char *held = sp_xcalloc((size_t)p->nb + 1, 1);
   for (int v = 0; v < p->nvar; v++) for (int i = 0; i < p->vn[v]; i++) held[p->vset[v][i]] = 1;
@@ -458,6 +661,17 @@ static void pk_procflow(PK *p) {
   free(held);
 }
 
+
+/* Is node n a read of its method's &block parameter? An empty, known flow set there means only blocks
+   spliced at the call sites reach it: their code is already counted in those callers. */
+static int pk_is_blk_param_read(PK *p, int n) {
+  if (n < 0 || nt_kind(p->nt, n) != NK_LocalVariableReadNode) return 0;
+  int s = p->c->nscope[n];
+  if (s < 0 || s >= p->ns) return 0;
+  const char *bp = p->c->scopes[s].blk_param, *nm = nt_str(p->nt, n, "name");
+  return bp && bp[0] && nm && sp_streq(bp, nm);
+}
+
 static void pk_build(PK *p) {
   Compiler *c = p->c;
   const NodeTable *nt = p->nt;
@@ -467,6 +681,9 @@ static void pk_build(PK *p) {
   for (int s = 0; s < p->ns; s++)
     if (c->scopes[s].name && c->scopes[s].def_node >= 0) p->names[p->nnames++] = (PkName){ c->scopes[s].name, s };
   qsort(p->names, (size_t)p->nnames, sizeof(PkName), pk_name_cmp);
+  p->pf_src = sp_xmalloc(sizeof(int) * ((size_t)p->ns + 1));
+  for (int s0 = 0; s0 < p->ns; s0++) p->pf_src[s0] = -1;
+  for (int s0 = 0; s0 < p->ns; s0++) { int pc = comp_scope_pf_clone(c, &c->scopes[s0]); if (pc >= 0 && pc < p->ns && pc != s0 && p->pf_src[pc] < 0) p->pf_src[pc] = s0; }
   /* lifted blocks */
   p->blk_of = sp_xmalloc(sizeof(int) * ((size_t)nn + 1));
   for (int i = 0; i < nn; i++) p->blk_of[i] = -1;
@@ -485,6 +702,14 @@ static void pk_build(PK *p) {
         continue;
       if (nt_kind(nt, call) != NK_CallNode) kind = a_block_is_lifted(c, call) ? PK_PROC : PK_NONE;
       else kind = pk_block_kind(p, call, n);
+      if (getenv("SPINEL_PARK_DEBUG")) {
+        int nt2 = nt_kind(nt, call) == NK_CallNode ? pk_targets(p, call) : -9;
+        fprintf(stderr, "park-block: line %d call .%s kind %d lifted %d targets %d scope %d/%d", (int)nt_int(nt, n, "node_line", 0),
+                nt_str(nt, call, "name") ? nt_str(nt, call, "name") : "?", kind, a_block_is_lifted(c, call), nt2, c->nscope[n], c->nscope[call]);
+        for (int i = 0; i < nt2 && i < 4; i++) fprintf(stderr, " t%d(pf %d blk %s fn %d)", p->tbuf[i], c->scopes[p->tbuf[i]].is_proc_form,
+                                                       c->scopes[p->tbuf[i]].blk_param ? c->scopes[p->tbuf[i]].blk_param : "-", pk_scope_is_fn(c, p->tbuf[i]));
+        fprintf(stderr, "\n");
+      }
     }
     if (kind == PK_NONE || c->nscope[n] < 0) continue;
     if (p->nb == cb) {
@@ -510,15 +735,17 @@ static void pk_build(PK *p) {
 
   for (int n = 0; n < nn; n++) {
     NodeKind k = nt_kind(nt, n);
-    p->cur_wide = 0;
+    p->cur_wide = 0; p->cur_bk = 0;
     if (k == NK_YieldNode) {
       int s = c->nscope[n], from = pk_owner(p, n);
       if (from < 0 || s < 0 || s >= p->ns) continue;
       if (c->scopes[s].is_lowered_yield || c->scopes[s].is_proc_form) {
         const char *bp = c->scopes[s].blk_param;
         int v = bp && bp[0] ? pk_var(p, 'L', s, bp) : -1;
+        p->cur_bk = v >= 0;
         if (v >= 0) for (int i = 0; i < p->vn[v]; i++) pk_edge(p, from, p->ns + p->vset[v][i], n);
         if (v < 0 || p->vunk[v] || p->vn[v] == 0) pk_edge(p, from, p->procs, n);
+        p->cur_bk = 0;
       }
       continue;
     }
@@ -564,7 +791,7 @@ static void pk_build(PK *p) {
         PkSrc ps = pk_src(p, nt_ref(nt, blk, "expression"));
         if (ps.kind == SRC_VAR) {
           for (int i = 0; i < p->vn[ps.v]; i++) pk_opaque(p, n, from, OP_BLOCK, p->ns + p->vset[ps.v][i], "instance_exec/eval of a proc");
-          if (p->vunk[ps.v] || p->vn[ps.v] == 0) pk_opaque(p, n, from, OP_PROCS, 0, "instance_exec/eval of a proc");
+          if (p->vunk[ps.v] || (p->vn[ps.v] == 0 && !pk_is_blk_param_read(p, nt_ref(nt, blk, "expression")))) pk_opaque(p, n, from, OP_PROCS, 0, "instance_exec/eval of a proc");
         }
         else if (ps.kind == SRC_BLOCK) pk_opaque(p, n, from, OP_BLOCK, p->ns + ps.v, "instance_exec/eval of a proc");
         else pk_opaque(p, n, from, OP_PROCS, 0, "instance_exec/eval of a proc");
@@ -578,21 +805,46 @@ static void pk_build(PK *p) {
       TyKind rt = infer_type(c, recv);
       if (rt == TY_PROC) {
         PkSrc ps = pk_src(p, recv);
+        p->cur_bk = pk_is_blk_param_read(p, recv);
         if (ps.kind == SRC_BLOCK) pk_edge(p, from, p->ns + ps.v, n);
         else if (ps.kind == SRC_VAR) {
           for (int i = 0; i < p->vn[ps.v]; i++) pk_edge(p, from, p->ns + p->vset[ps.v][i], n);
-          if (p->vunk[ps.v] || p->vn[ps.v] == 0) pk_edge(p, from, p->procs, n);
+          if (p->vunk[ps.v] || (p->vn[ps.v] == 0 && !pk_is_blk_param_read(p, recv))) pk_edge(p, from, p->procs, n);
         }
         else pk_edge(p, from, p->procs, n);
+        p->cur_bk = 0;
         continue;
       }
       if (rt == TY_METHOD) { pk_opaque(p, n, from, OP_ANY, 0, "a Method object's call"); continue; }
+      /* a boxed value's call: a proc it holds is run by the runtime today (sp_poly_callable_call_kw), which
+         cannot unwind; P2 emits an inline Proc arm for such a call in a transformed function (as it does for a
+         BoundMethod), so it is an edge to each proc it may run, counted for P2. User classes' #call methods are
+         dispatched in the emitted code (edges below). */
+      if (rt == TY_POLY || rt == TY_UNKNOWN) {
+        PkSrc ps = pk_src(p, recv);
+        p->cur_bk = pk_is_blk_param_read(p, recv);
+        if (ps.kind == SRC_VAR) {
+          for (int i = 0; i < p->vn[ps.v]; i++) pk_edge(p, from, p->ns + p->vset[ps.v][i], n);
+          if (p->vunk[ps.v]) pk_edge(p, from, p->procs, n);
+        }
+        else if (ps.kind == SRC_BLOCK) pk_edge(p, from, p->ns + ps.v, n);
+        /* (an untracked boxed value's [] or === is an index or a match far more often than a proc's call: only
+           call and () reach the pool) */
+        else if (sp_streq(nm, "call") || sp_streq(nm, "()")) pk_edge(p, from, p->procs, n);
+        if (ps.kind != SRC_VAR && ps.kind != SRC_BLOCK && !sp_streq(nm, "call") && !sp_streq(nm, "()")) goto not_proc_call;
+        if (ps.kind == SRC_VAR && !p->vn[ps.v] && !p->vunk[ps.v] && !sp_streq(nm, "call") && !sp_streq(nm, "()")) goto not_proc_call;
+        if (p->npoly_call == p->cpoly_call) { p->cpoly_call = p->cpoly_call ? p->cpoly_call * 2 : 64; p->poly_call = sp_xrealloc(p->poly_call, sizeof(int) * (size_t)p->cpoly_call); }
+        p->poly_call[p->npoly_call++] = n;
+      }
     }
+  not_proc_call:;
+    p->cur_bk = 0;
     /* a block handed on by value (&blk): whatever takes it may call it */
     int nonlit = blk >= 0 && nt_kind(nt, blk) != NK_BlockNode;
     int tg[CPT_MAX], cnt = pk_call_targets(p, n, tg, CPT_MAX);
     if (nonlit) {
       PkSrc ps = pk_src(p, nt_ref(nt, blk, "expression"));
+      p->cur_bk = pk_is_blk_param_read(p, nt_ref(nt, blk, "expression"));
       int spliced = 0;
       for (int i = 0; i < cnt; i++) spliced |= !pk_scope_is_fn(c, tg[i]);
       if (cnt == 0 || spliced || cnt < 0) {
@@ -602,7 +854,7 @@ static void pk_build(PK *p) {
             if (cnt == 0) pk_opaque(p, n, from, OP_BLOCK, p->ns + p->vset[ps.v][i], "a proc handed to a runtime method");
             else pk_edge(p, from, p->ns + p->vset[ps.v][i], n);
           }
-          if (p->vunk[ps.v] || p->vn[ps.v] == 0) {
+          if (p->vunk[ps.v] || (p->vn[ps.v] == 0 && !pk_is_blk_param_read(p, nt_ref(nt, blk, "expression")))) {
             if (cnt == 0) pk_opaque(p, n, from, OP_PROCS, 0, "a proc handed to a runtime method");
             else pk_edge(p, from, p->procs, n);
           }
@@ -614,7 +866,30 @@ static void pk_build(PK *p) {
         else if (cnt == 0) pk_opaque(p, n, from, OP_PROCS, 0, "a proc handed to a runtime method");
         else pk_edge(p, from, p->procs, n);
       }
+      else {
+        /* handed to a program method that keeps it: this function's frame is under that proc's run, so an edge to
+           each proc (the callee's own run of it is its ebk edge) */
+        if (ps.kind == SRC_VAR) {
+          for (int i = 0; i < p->vn[ps.v]; i++) pk_edge(p, from, p->ns + p->vset[ps.v][i], n);
+          if (p->vunk[ps.v] || (p->vn[ps.v] == 0 && !pk_is_blk_param_read(p, nt_ref(nt, blk, "expression")))) pk_edge(p, from, p->procs, n);
+        }
+        else if (ps.kind == SRC_BLOCK) pk_edge(p, from, p->ns + ps.v, n);
+        else pk_edge(p, from, p->procs, n);
+      }
+      p->cur_bk = 0;
     }
+    /* a literal block handed to a program method that keeps it: an edge from here to the block (it runs under this
+       call); the method's own run of it is its ebk edge, so a method that parks only through blocks does not make
+       every caller park */
+    if (getenv("SPINEL_PARK_DEBUG") && blk >= 0 && nt_kind(nt, blk) == NK_BlockNode && p->blk_of[blk] >= 0) {
+      int ec = cplan_emitted_targets(c, n, p->tbuf, CPT_MAX), en = cplan_entries(c, n, p->tbuf, CPT_MAX);
+      fprintf(stderr, "park-call: line %d .%s kind %d targets %d (emitted %d, entries %d):", (int)nt_int(nt, n, "node_line", 0), nm,
+              p->blk_kind[p->blk_of[blk]], cnt, ec, en);
+      for (int i = 0; i < cnt; i++) { char l2[300]; pk_scope_label(p, tg[i], l2, sizeof l2); fprintf(stderr, " %s%s", l2, c->scopes[tg[i]].is_proc_form ? "(pf)" : ""); }
+      fprintf(stderr, "\n");
+    }
+    if (blk >= 0 && nt_kind(nt, blk) == NK_BlockNode && p->blk_of[blk] >= 0 && p->blk_kind[p->blk_of[blk]] == PK_PROC && cnt > 0)
+      pk_edge(p, from, p->ns + p->blk_of[blk], n);
     p->cur_wide = 0;
     if (blk >= 0 && nt_kind(nt, blk) == NK_BlockNode && p->blk_of[blk] >= 0 && p->blk_kind[p->blk_of[blk]] == PK_RUNTIME)
       pk_opaque(p, n, from, OP_BLOCK, p->ns + p->blk_of[blk], "a block runtime C runs");
@@ -634,6 +909,32 @@ static void pk_build(PK *p) {
       /* (a dispatch on a boxed receiver with more than one arm: its arms are what its class facts leave open) */
       if (all > 1 && recv >= 0 && repr_of(c, recv).kind == RK_BOXED) p->cur_wide = 1;
       for (int i = 0; i < all; i++) pk_edge(p, from, p->tbuf[i], n); }
+  }
+  /* a proc-form clone emitted from its source's nodes (it owns none of its own) makes the source's calls, and runs
+     the procs its own &block holds where the source's body reads the block */
+  {
+    int *owns = sp_xcalloc((size_t)p->ns + 1, sizeof(int));
+    for (int n = 0; n < nn; n++) { int sc0 = c->nscope[n]; if (sc0 >= 0 && sc0 < p->ns) owns[sc0]++; }
+    int ne0 = p->ne;
+    for (int src = 0; src < p->ns; src++) {
+      int pc = comp_scope_pf_clone(c, &c->scopes[src]);
+      if (pc < 0 || pc >= p->ns || pc == src || owns[pc]) continue;
+      for (int e = 0; e < ne0; e++) {
+        if (p->ef[e] != src) continue;
+        int to = p->et[e];
+        p->cur_wide = p->ew[e]; p->cur_bk = p->ebk[e];
+        if (p->ebk[e]) {
+          /* (the source's run of its &block: the clone runs the procs its own &block holds) */
+          const char *bp = c->scopes[pc].blk_param;
+          int v = bp && bp[0] ? pk_var(p, 'L', pc, bp) : -1;
+          if (v >= 0) { for (int i = 0; i < p->vn[v]; i++) pk_edge(p, pc, p->ns + p->vset[v][i], p->es[e]); continue; }
+        }
+        pk_edge(p, pc, to, p->es[e]);
+      }
+      if (p->seed[src] && !p->seed[pc]) { p->seed[pc] = 1; p->seed_site[pc] = p->seed_site[src]; }
+    }
+    p->cur_wide = 0; p->cur_bk = 0;
+    free(owns);
   }
   /* roots: fiber bodies, and the methods --park-root names */
   for (int b = 0; b < p->nb; b++)
@@ -669,6 +970,53 @@ static void pk_csr(PK *p, int rev, int **off_out, int **adj_out, int **eid_out) 
   *off_out = off; *adj_out = adj; *eid_out = eid;
 }
 
+
+/* The closure of root without the edges `cut` marks: functions and park-capable sites it would transform */
+static void pk_closure(PK *p, int root, const unsigned char *cut, const int *off, const int *adj, const int *eid,
+                       const int *roff, const int *radj, const int *reid, unsigned char *mp, unsigned char *re, int *q,
+                       int *nfn, int *nsites) {
+  memset(mp, 0, (size_t)p->nv + 1); memset(re, 0, (size_t)p->nv + 1);
+  int h = 0, t = 0;
+  for (int v = 0; v < p->nv; v++) if (p->seed[v]) { mp[v] = 1; q[t++] = v; }
+  while (h < t) { int v = q[h++]; for (int k = roff[v]; k < roff[v + 1]; k++) if (!cut[reid[k]] && !p->ebk[reid[k]] && !mp[radj[k]]) { mp[radj[k]] = 1; q[t++] = radj[k]; } }
+  /* (bit 2: transformable only because a proc its own &block holds parks) */
+  for (int e = 0; e < p->ne; e++) if (!cut[e] && p->ebk[e] && (mp[p->et[e]] & 1) && !(mp[p->ef[e]] & 1)) mp[p->ef[e]] |= 2;
+  h = t = 0; q[t++] = root; re[root] = 1;
+  while (h < t) { int v = q[h++]; for (int k = off[v]; k < off[v + 1]; k++) if (!cut[eid[k]] && !re[adj[k]]) { re[adj[k]] = 1; q[t++] = adj[k]; } }
+  int f = 0, sc = 0;
+  for (int v = 0; v < p->procs; v++) if (re[v] && mp[v] && pk_is_fn_node(p, v)) { f++; if (p->seed[v]) sc++; }
+  /* park-capable sites: call nodes, each once */
+  if (p->stamp_cap < p->nt->count + 1) { p->stamp_cap = p->nt->count + 1; p->stamp = sp_xrealloc(p->stamp, sizeof(int) * (size_t)p->stamp_cap); memset(p->stamp, 0, sizeof(int) * (size_t)p->stamp_cap); }
+  p->stamp_gen++;
+  for (int e = 0; e < p->ne; e++) {
+    int a = p->ef[e], st = p->es[e];
+    if (cut[e] || st < 0 || a >= p->procs || !re[a] || !mp[a] || !(mp[p->et[e]] & 1) || p->stamp[st] == p->stamp_gen) continue;
+    p->stamp[st] = p->stamp_gen; sc++;
+  }
+  *nfn = f; *nsites = sc;
+}
+
+/* What a person reads as the receiver of call n */
+static void pk_recv_text(PK *p, int n, char *buf, size_t cap) {
+  const NodeTable *nt = p->nt;
+  int r = nt_ref(nt, n, "receiver");
+  if (r < 0) { snprintf(buf, cap, "self"); return; }
+  NodeKind k = nt_kind(nt, r);
+  const char *nm = nt_str(nt, r, "name");
+  if (k == NK_LocalVariableReadNode && nm) {
+    /* (a renamed block parameter keeps its name after the last _) */
+    const char *u = strrchr(nm, '_');
+    snprintf(buf, cap, "%s", (nm[0] == 'B' && u && u[1]) ? u + 1 : nm);
+  }
+  else if ((k == NK_InstanceVariableReadNode || k == NK_GlobalVariableReadNode || k == NK_ConstantReadNode) && nm) snprintf(buf, cap, "%s", nm);
+  else if (k == NK_CallNode && nm) {
+    char inner[200];
+    pk_recv_text(p, r, inner, sizeof inner);
+    snprintf(buf, cap, "%s.%s", inner, nm);
+  }
+  else snprintf(buf, cap, "(expression)");
+}
+
 static void pk_print_path(PK *p, const int *pe, int to, FILE *out) {
   int chain[64], n = 0;
   for (int v = to; v >= 0 && n < 64; ) {
@@ -701,14 +1049,28 @@ void an_park_facts(Compiler *c) {
   int *roff, *radj, *reid, *off, *adj, *eid;
   pk_csr(&p, 1, &roff, &radj, &reid);
   pk_csr(&p, 0, &off, &adj, &eid);
+  if (getenv("SPINEL_PARK_EDGES")) {
+    const char *want = getenv("SPINEL_PARK_EDGES");
+    for (int e = 0; e < p.ne; e++) {
+      char a[300], b[300];
+      if (p.ef[e] >= p.procs) continue;
+      pk_label(&p, p.ef[e], a, sizeof a);
+      if (!strstr(a, want)) continue;
+      pk_label(&p, p.et[e], b, sizeof b);
+      fprintf(stderr, "park-edge: [%d] %s -> [%d] %s%s%s\n", p.ef[e], a, p.et[e], b, p.ebk[e] ? " (own &block)" : "", p.ew[e] ? " (boxed arm)" : "");
+    }
+    for (int v = 0; v < p.ns; v++) { char a[300]; pk_label(&p, v, a, sizeof a); if (strstr(a, want)) fprintf(stderr, "park-scope: [%d] %s fn %d pf %d src %d\n", v, a, pk_is_fn_node(&p, v), c->scopes[v].is_proc_form, p.pf_src[v]); }
+  }
   /* may park: every node from which a park point is reachable */
   unsigned char *mp = sp_xcalloc((size_t)p.nv + 1, 1);
   int *q = sp_xmalloc(sizeof(int) * ((size_t)p.nv + 1)), qh = 0, qt = 0, nseeds = 0;
   for (int v = 0; v < p.nv; v++) if (p.seed[v]) { mp[v] = 1; q[qt++] = v; nseeds++; }
   while (qh < qt) {
     int v = q[qh++];
-    for (int k = roff[v]; k < roff[v + 1]; k++) if (!mp[radj[k]]) { mp[radj[k]] = 1; q[qt++] = radj[k]; }
+    for (int k = roff[v]; k < roff[v + 1]; k++) if (!p.ebk[reid[k]] && !mp[radj[k]]) { mp[radj[k]] = 1; q[qt++] = radj[k]; }
   }
+  /* (bit 2: transformable only because a proc its own &block holds parks) */
+  for (int e = 0; e < p.ne; e++) if (p.ebk[e] && (mp[p.et[e]] & 1) && !(mp[p.ef[e]] & 1)) mp[p.ef[e]] |= 2;
   int any_mp = nseeds > 0;
   /* program totals */
   int nfn = 0, nfn_mp = 0, nfn_blk = 0;
@@ -744,9 +1106,9 @@ void an_park_facts(Compiler *c) {
       if (!reach[o->owner]) continue;
       int parks = 0;
       if (o->kind == OP_ANY) parks = any_mp;
-      else if (o->kind == OP_NAMES) { int cnt; pk_names_of(&p, p.names[o->arg].name, &cnt); for (int j = 0; j < cnt; j++) parks |= mp[p.names[o->arg + j].scope]; }
-      else if (o->kind == OP_BLOCK) parks = mp[o->arg];
-      else if (o->kind == OP_PROCS) parks = mp[p.procs];
+      else if (o->kind == OP_NAMES) { int cnt; pk_names_of(&p, p.names[o->arg].name, &cnt); for (int j = 0; j < cnt; j++) parks |= mp[p.names[o->arg + j].scope] & 1; }
+      else if (o->kind == OP_BLOCK) parks = mp[o->arg] & 1;
+      else if (o->kind == OP_PROCS) parks = mp[p.procs] & 1;
       if (parks) nblk++;
     }
     if (!mp[root] && !nblk) { fprintf(out, "\nroot %s: never parks (no park point reachable)\n", lab); continue; }
@@ -754,9 +1116,11 @@ void an_park_facts(Compiler *c) {
     int ntr = 0, nsites = 0;
     long tr_nodes = 0;
     int *sites_of = sp_xcalloc((size_t)p.procs + 1, sizeof(int));
+    if (p.stamp_cap < p.nt->count + 1) { p.stamp_cap = p.nt->count + 1; p.stamp = sp_xrealloc(p.stamp, sizeof(int) * (size_t)p.stamp_cap); memset(p.stamp, 0, sizeof(int) * (size_t)p.stamp_cap); }
+    p.stamp_gen++;
     for (int e = 0; e < p.ne; e++) {
-      int a = p.ef[e], b = p.et[e];
-      if (a < p.procs && reach[a] && mp[a] && mp[b] && p.es[e] >= 0) sites_of[a]++;
+      int a = p.ef[e], b = p.et[e], st = p.es[e];
+      if (a < p.procs && reach[a] && mp[a] && (mp[b] & 1) && st >= 0 && p.stamp[st] != p.stamp_gen) { p.stamp[st] = p.stamp_gen; sites_of[a]++; }
     }
     for (int v = 0; v < p.procs; v++) {
       if (!reach[v] || !mp[v] || !pk_is_fn_node(&p, v)) continue;
@@ -767,7 +1131,7 @@ void an_park_facts(Compiler *c) {
       unsigned char *mp2 = sp_xcalloc((size_t)p.nv + 1, 1), *re2 = sp_xcalloc((size_t)p.nv + 1, 1);
       int h = 0, t = 0;
       for (int v = 0; v < p.nv; v++) if (p.seed[v]) { mp2[v] = 1; q[t++] = v; }
-      while (h < t) { int v = q[h++]; for (int k = roff[v]; k < roff[v + 1]; k++) if (!p.ew[reid[k]] && !mp2[radj[k]]) { mp2[radj[k]] = 1; q[t++] = radj[k]; } }
+      while (h < t) { int v = q[h++]; for (int k = roff[v]; k < roff[v + 1]; k++) if (!p.ew[reid[k]] && !p.ebk[reid[k]] && !mp2[radj[k]]) { mp2[radj[k]] = 1; q[t++] = radj[k]; } }
       h = t = 0; q[t++] = root; re2[root] = 1;
       while (h < t) { int v = q[h++]; for (int k = off[v]; k < off[v + 1]; k++) if (!p.ew[eid[k]] && !re2[adj[k]]) { re2[adj[k]] = 1; q[t++] = adj[k]; } }
       int n2 = 0, s2 = 0; long nd2 = 0;
@@ -777,12 +1141,12 @@ void an_park_facts(Compiler *c) {
       /* the wide call sites that pull the most into the closure: by the functions a wide edge alone makes may-park */
       (void)n2; (void)s2; (void)nd2;
       int nwide = 0;
-      for (int e = 0; e < p.ne; e++) if (p.ew[e] && p.ef[e] < p.procs && reach[p.ef[e]] && mp[p.et[e]] && !mp2[p.et[e]] && p.es[e] >= 0) nwide++;
+      for (int e = 0; e < p.ne; e++) if (p.ew[e] && p.ef[e] < p.procs && reach[p.ef[e]] && (mp[p.et[e]] & 1) && !mp2[p.et[e]] && p.es[e] >= 0) nwide++;
       fprintf(out, "\nroot %s: %d edges into the closure come from the arms of boxed dispatches, at sites such as:\n", lab, nwide);
       /* the call sites with the most of them (a type there narrows the dispatch) */
       int top[12], tc[12], nt2 = 0;
       for (int e = 0; e < p.ne; e++) {
-        if (!(p.ew[e] && p.ef[e] < p.procs && reach[p.ef[e]] && mp[p.et[e]] && !mp2[p.et[e]] && p.es[e] >= 0)) continue;
+        if (!(p.ew[e] && p.ef[e] < p.procs && reach[p.ef[e]] && (mp[p.et[e]] & 1) && !mp2[p.et[e]] && p.es[e] >= 0)) continue;
         int site = p.es[e], seen2 = 0;
         for (int j = 0; j < nt2; j++) if (top[j] == site) { tc[j]++; seen2 = 1; }
         if (!seen2) { if (nt2 < 12) { top[nt2] = site; tc[nt2] = 1; nt2++; } }
@@ -796,6 +1160,9 @@ void an_park_facts(Compiler *c) {
       free(mp2); free(re2); free(so2);
     }
     fprintf(out, "\nroot %s: %s\n", lab, nblk ? "STACKFUL (blockers below)" : "stackless");
+    { int npc = 0;
+      for (int i = 0; i < p.npoly_call; i++) { int o = own[p.poly_call[i]]; if (o >= 0 && reach[o] && mp[o]) npc++; }
+      if (npc) fprintf(out, "  needs P2's inline Proc arm at %d boxed .call sites in transformed functions (the runtime runs such a proc today)\n", npc); }
     fprintf(out, "  transforms %d of %d functions (%.1f%%), %d park-capable call sites; their code: %.1f%% of the program's nodes\n",
             ntr, nfn, nfn ? 100.0 * ntr / nfn : 0.0, nsites, nodes_all ? 100.0 * (double)tr_nodes / (double)nodes_all : 0.0);
     if (nblk) {
@@ -806,9 +1173,9 @@ void an_park_facts(Compiler *c) {
         if (!reach[o->owner]) continue;
         int parks = 0;
         if (o->kind == OP_ANY) parks = any_mp;
-        else if (o->kind == OP_NAMES) { int cnt; pk_names_of(&p, p.names[o->arg].name, &cnt); for (int j = 0; j < cnt; j++) parks |= mp[p.names[o->arg + j].scope]; }
-        else if (o->kind == OP_BLOCK) parks = mp[o->arg];
-        else if (o->kind == OP_PROCS) parks = mp[p.procs];
+        else if (o->kind == OP_NAMES) { int cnt; pk_names_of(&p, p.names[o->arg].name, &cnt); for (int j = 0; j < cnt; j++) parks |= mp[p.names[o->arg + j].scope] & 1; }
+        else if (o->kind == OP_BLOCK) parks = mp[o->arg] & 1;
+        else if (o->kind == OP_PROCS) parks = mp[p.procs] & 1;
         if (!parks) continue;
         char at[256], ow[512];
         pk_site(&p, o->site, at, sizeof at);
@@ -847,6 +1214,87 @@ void an_park_facts(Compiler *c) {
         fprintf(out, "    %3d sites  %5ld nodes  %s\n", sites_of[v] + (p.seed[v] ? 1 : 0), nodes_of[v], l2);
       }
     }
+
+    /* SPINEL_PARK_RANK=n: the boxed dispatch sites whose arms that park pull the most into the closure, chosen
+       greedily (each pick given the ones before it), with what typing them would leave */
+    const char *rk = getenv("SPINEL_PARK_RANK");
+    if (rk && mp[root]) {
+      int want = atoi(rk) > 0 ? atoi(rk) : 30;
+      unsigned char *cut = sp_xcalloc((size_t)p.ne + 1, 1), *mpx = sp_xmalloc((size_t)p.nv + 1), *rex = sp_xmalloc((size_t)p.nv + 1);
+      int *qx = sp_xmalloc(sizeof(int) * ((size_t)p.nv + 1));
+      /* candidates: the call sites of boxed-arm edges from transformed functions into may-park targets */
+      int ncand = 0, ccap = 256, *cand = sp_xmalloc(sizeof(int) * (size_t)ccap);
+      unsigned char *isc = sp_xcalloc((size_t)p.nt->count + 1, 1);
+      for (int e = 0; e < p.ne; e++) {
+        int a = p.ef[e], st = p.es[e];
+        if (!p.ew[e] || st < 0 || a >= p.procs || !reach[a] || !mp[a] || !(mp[p.et[e]] & 1) || isc[st]) continue;
+        isc[st] = 1;
+        /* (a site whose every arm parks parks whatever its type: typing it removes nothing) */
+        int quiet = 0;
+        for (int e2 = 0; e2 < p.ne; e2++) if (p.es[e2] == st && p.ew[e2] && !(mp[p.et[e2]] & 1)) { quiet = 1; break; }
+        if (!quiet) continue;
+        if (ncand == ccap) { ccap *= 2; cand = sp_xrealloc(cand, sizeof(int) * (size_t)ccap); }
+        cand[ncand++] = st;
+      }
+      /* each site's edges, by site */
+      int f0, s0;
+      pk_closure(&p, root, cut, off, adj, eid, roff, radj, reid, mpx, rex, qx, &f0, &s0);
+      int *score = sp_xcalloc((size_t)ncand + 1, sizeof(int));
+      for (int i = 0; i < ncand; i++) {
+        for (int e = 0; e < p.ne; e++) if (p.es[e] == cand[i] && p.ew[e] && (mp[p.et[e]] & 1)) cut[e] = 1;
+        int f1, s1;
+        pk_closure(&p, root, cut, off, adj, eid, roff, radj, reid, mpx, rex, qx, &f1, &s1);
+        score[i] = s0 - s1;
+        for (int e = 0; e < p.ne; e++) if (p.es[e] == cand[i]) cut[e] = 0;
+      }
+      /* the top 120 by their own score go to the greedy round */
+      int *ord = sp_xmalloc(sizeof(int) * ((size_t)ncand + 1));
+      for (int i = 0; i < ncand; i++) ord[i] = i;
+      for (int i = 0; i < ncand; i++) for (int j = i + 1; j < ncand; j++) if (score[ord[j]] > score[ord[i]]) { int t2 = ord[i]; ord[i] = ord[j]; ord[j] = t2; }
+      int pool_n = ncand < 120 ? ncand : 120;
+      unsigned char *taken = sp_xcalloc((size_t)pool_n + 1, 1);
+      fprintf(out, "\n  boxed dispatch sites to type, by the park-capable sites each removes (greedy; %d candidates; closure now %d functions, %d sites):\n", ncand, f0, s0);
+      int cf = f0, cs = s0;
+      for (int pick = 0; pick < want && pick < pool_n; pick++) {
+        int best = -1, bf = 0, bs = 0, gain = 0;
+        for (int i = 0; i < pool_n; i++) {
+          if (taken[i]) continue;
+          int site = cand[ord[i]];
+          for (int e = 0; e < p.ne; e++) if (p.es[e] == site && p.ew[e] && (mp[p.et[e]] & 1)) cut[e] |= 2;
+          int f1, s1;
+          pk_closure(&p, root, cut, off, adj, eid, roff, radj, reid, mpx, rex, qx, &f1, &s1);
+          for (int e = 0; e < p.ne; e++) cut[e] &= (unsigned char)~2;
+          /* (a cut that leaves a park point the root reaches now out of its closure severs a path the
+             root really takes: whatever the type, that dispatch reaches a park) */
+          int severs = 0;
+          for (int v = 0; v < p.procs && !severs; v++) if (p.seed[v] && reach[v] && !(rex[v] && mpx[v])) severs = 1;
+          if (severs) continue;
+          if (cs - s1 > gain) { gain = cs - s1; best = i; bf = f1; bs = s1; }
+        }
+        if (best < 0) break;
+        taken[best] = 1;
+        int site = cand[ord[best]];
+        for (int e = 0; e < p.ne; e++) if (p.es[e] == site && p.ew[e] && (mp[p.et[e]] & 1)) cut[e] = 1;
+        char at[256], ow[512], rt2[256], arms[600];
+        pk_site(&p, site, at, sizeof at);
+        pk_label(&p, own[site] >= 0 ? own[site] : 0, ow, sizeof ow);
+        pk_recv_text(&p, site, rt2, sizeof rt2);
+        int na = 0, nall = 0; size_t al = 0; arms[0] = 0;
+        for (int e = 0; e < p.ne; e++) {
+          if (p.es[e] != site || !p.ew[e]) continue;
+          nall++;
+          if (!(mp[p.et[e]] & 1)) continue;
+          if (na < 3) { char l2[300]; pk_label(&p, p.et[e], l2, sizeof l2); al += (size_t)snprintf(arms + al, sizeof arms - al, "%s%s", na ? ", " : "", l2); if (al >= sizeof arms) al = sizeof arms - 1; }
+          na++;
+        }
+        fprintf(out, "    %2d. %s  %s.%s in %s\n        removes %d sites, %d functions (closure %d -> %d functions); %d of its %d arms park: %s%s\n",
+                pick + 1, at, rt2, nt_str(p.nt, site, "name") ? nt_str(p.nt, site, "name") : "?", ow,
+                cs - bs, cf - bf, cf, bf, na, nall, arms, na > 3 ? ", ..." : "");
+        cf = bf; cs = bs;
+      }
+      fprintf(out, "  with all of those typed: %d functions, %d sites (from %d, %d)\n", cf, cs, f0, s0);
+      free(cut); free(mpx); free(rex); free(qx); free(cand); free(isc); free(score); free(ord); free(taken);
+    }
     /* SPINEL_PARK_WHY=text: for each transformed function whose name holds it, a path down to a park point */
     const char *why = getenv("SPINEL_PARK_WHY");
     if (why) {
@@ -874,5 +1322,5 @@ void an_park_facts(Compiler *c) {
   free(reach); free(pe); free(q); free(mp); free(own); free(nodes_of);
   free(roff); free(radj); free(reid); free(off); free(adj); free(eid);
   free(p.blk_of); free(p.blk_node); free(p.blk_call); free(p.blk_kind); free(p.names);
-  free(p.tbuf); free(p.ew); free(p.ef); free(p.et); free(p.es); free(p.seed); free(p.seed_site); free(p.op); free(p.roots);
+  free(p.tbuf); free(p.pf_src); free(p.stamp); free(p.poly_call); free(p.ew); free(p.ebk); free(p.ef); free(p.et); free(p.es); free(p.seed); free(p.seed_site); free(p.op); free(p.roots);
 }
