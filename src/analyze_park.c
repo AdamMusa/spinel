@@ -1366,9 +1366,38 @@ int park_region_dispatch(Compiler *c, int b, int *ks, int *nexts, int cap) {
 int park_site_index(Compiler *c, int node) { (void)c; return pl_site && node >= 0 && node < pl_nn ? pl_site[node] : 0; }
 int park_stmt_label(Compiler *c, int node) { (void)c; return pl_label && node >= 0 && node < pl_nn ? pl_label[node] : 0; }
 
+/* A builtin's call with no effect a second run would repeat: a site's own receiver and arguments may hold these,
+   since a rewind re-issues the call only to rebuild the callee's frame (the callee takes its own locals back and
+   ignores what it is passed) */
+static PK *pl_pk;
+static int pl_pure(const NodeTable *nt, int n);
+static int pl_pure_call(const NodeTable *nt, int n) {
+  static const char *const ok[] = { "+", "-", "*", "/", "%", "**", "-@", "+@", "==", "!=", "<", ">", "<=", ">=", "<=>", "!",
+    "&", "|", "^", "~", "to_s", "to_i", "to_f", "to_sym", "to_str", "inspect", "size", "length", "empty?", "nil?", "zero?",
+    "positive?", "negative?", "[]", "first", "last", "dup", "frozen?", "abs", "floor", "ceil", "round", "succ", "pred",
+    "key?", "include?", "start_with?", "end_with?", "bytesize", "count", "min", "max", "join", "freeze", NULL };
+  const char *nm = nt_str(nt, n, "name");
+  if (!nm || nt_ref(nt, n, "block") >= 0) return 0;
+  int hit = 0;
+  for (int i = 0; ok[i]; i++) if (sp_streq(nm, ok[i])) { hit = 1; break; }
+  if (!hit || !pl_pk || pk_targets(pl_pk, n) != 0) return 0;   /* (a program method of the name: its effects are its own) */
+  if (!pl_pure(nt, nt_ref(nt, n, "receiver"))) return 0;
+  int args = nt_ref(nt, n, "arguments"), ac = 0;
+  const int *av = args >= 0 ? nt_arr(nt, args, "arguments", &ac) : NULL;
+  for (int i = 0; i < ac; i++) if (!pl_pure(nt, av[i])) return 0;
+  return 1;
+}
 static int pl_pure(const NodeTable *nt, int n) {
   if (n < 0) return 1;
   switch (nt_kind(nt, n)) {
+    case NK_CallNode: return pl_pure_call(nt, n);
+    case NK_ParenthesesNode: { int bd = nt_ref(nt, n, "body"), bc = 0; const int *bs = bd >= 0 && nt_kind(nt, bd) == NK_StatementsNode ? nt_arr(nt, bd, "body", &bc) : NULL; return bc == 1 && pl_pure(nt, bs[0]); }
+    case NK_InterpolatedStringNode: case NK_ArrayNode: {
+      int pc = 0; const int *ps = nt_arr(nt, n, nt_kind(nt, n) == NK_ArrayNode ? "elements" : "parts", &pc);
+      for (int i = 0; i < pc; i++) if (!pl_pure(nt, ps[i])) return 0;
+      return 1;
+    }
+    case NK_EmbeddedStatementsNode: { int st = nt_ref(nt, n, "statements"), bc = 0; const int *bs = st >= 0 ? nt_arr(nt, st, "body", &bc) : NULL; return bc <= 1 && (bc == 0 || pl_pure(nt, bs[0])); }
     case NK_LocalVariableReadNode: case NK_InstanceVariableReadNode: case NK_SelfNode: case NK_IntegerNode:
     case NK_FloatNode: case NK_StringNode: case NK_SymbolNode: case NK_NilNode: case NK_TrueNode: case NK_FalseNode:
     case NK_ConstantReadNode: case NK_ConstantPathNode:
@@ -1445,6 +1474,7 @@ void an_park_plan(Compiler *c) {
   memset(&p, 0, sizeof p);
   p.c = c; p.nt = c->nt; p.par = comp_parent_map(c); p.ns = c->nscopes;
   pk_build(&p);
+  pl_pk = &p;
   int nn = p.nt->count;
   free(pl_fiber_ok); free(pl_xform); free(pl_xform_blk); free(pl_site); free(pl_label);
   pl_nn = nn; pl_ns = p.ns;
@@ -1576,4 +1606,5 @@ void an_park_plan(Compiler *c) {
   free(p.blk_of); free(p.blk_node); free(p.blk_call); free(p.blk_kind); free(p.names);
   free(p.tbuf); free(p.pf_src); free(p.stamp); free(p.poly_call); free(p.ew); free(p.ebk);
   free(p.ef); free(p.et); free(p.es); free(p.seed); free(p.seed_site); free(p.op); free(p.roots);
+  pl_pk = NULL;
 }
