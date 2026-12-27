@@ -461,6 +461,9 @@ int method_may_lack_block(Compiler *c, int mi);   /* may some call enter mi with
 int call_forwards_own_block(Compiler *c, int cid);
 int yield_value_diverges(Compiler *c, int mi);
 int yield_boxed_site(Compiler *c, int mi);
+int yield_node_diverges(Compiler *c, int node);
+int yield_answer_boxed(Compiler *c, int mi);
+int nt_subtree_yields(const NodeTable *nt, int id, int in_blocks);
 /* Is node `id` the value scope `mi` returns by falling off its end? */
 int node_is_scope_tail(Compiler *c, int mi, int id);
 TyKind yield_aware_elem_ty(Compiler *c, int node);
@@ -548,6 +551,11 @@ void an_block_env(const NodeTable *nt, int block, ANameSet *names, int *yields);
 int an_const_set_call(const NodeTable *nt, int w, const char **name);
 int an_const_set_any(const NodeTable *nt, const int *parent, int n);
 const char *an_literal_name(const NodeTable *nt, int node);   /* a Symbol or String node's text, or NULL */
+int an_visibility_word(const NodeTable *nt, int id);   /* a bare `private`, `module_function`: its BVIS_*, else 0 */
+int an_reopens_builtin(const Compiler *c, int id);
+int an_subtree_param_named(const NodeTable *nt, int root, const char *name);
+int an_paren_tail(const NodeTable *nt, int n);
+void *an_grow(void *p, int n, int *cap, size_t sz);   /* room for one more after n entries of sz bytes */
 int an_aliases_name(Compiler *c, const char *a, const char *b);   /* does the program alias method a or b (b may be NULL), or an alias it cannot read */
 const char *an_block_env_gap(const NodeTable *nt, int block);   /* why a define_method block cannot close over the method around it (it yields to its block), or NULL */
 /* The return type of a call to method `mi`. A method whose body is just a
@@ -1255,6 +1263,7 @@ int desugar_object_definers(Compiler *c);
 int refuse_instance_eval_defs(Compiler *c);
 int desugar_user_send_others(Compiler *c);
 int desugar_method_missing_super(Compiler *c);
+int desugar_exc_missing_calls(Compiler *c);
 int desugar_ostruct_delete_field_block(Compiler *c);
 int desugar_super_method_missing(Compiler *c);
 int desugar_missing_cmethod_calls(Compiler *c);
@@ -1665,6 +1674,7 @@ void analyze_cond_def_groups(Compiler *c);
 int desugar_vis_section_words(Compiler *c);   /* send(:private) -> private, EV == 5 ? private : public -> the arm */
 int desugar_vis_section_conds(Compiler *c);   /* private if c; def m -> v = 3 if c; def m; private :m if v == 3 */
 int desugar_and_or_defs(Compiler *c);
+int desugar_mixin_stand_ins(Compiler *c);
 int desugar_conditional_defs(Compiler *c);
 int desugar_feature_hook_removes(Compiler *c);
 int desugar_concat_builtin_version(Compiler *c);
@@ -1834,6 +1844,12 @@ int program_name_makers(Compiler *c, int **out);
 int name_mention_nodes(Compiler *c, const char *nm, int **out);
 int pum_name_is_callback(const char *nm);   /* a name builtin code may call unspelled */
 int lr_name_makes_code(const char *name);   /* a builtin name that hands back code to run later (analyze_elab.c) */
+int pum_name_is_implicit_callback(const char *nm);   /* the names builtin code calls back unspelled, builtin method names left out */
+/* The fixpoint's rounds infer the methods a run may reach alone (analyze.c; SPINEL_REACH_SKIP=0 infers them all) */
+int an_reach_skip_on(void);
+void an_reach_live_update(Compiler *c);
+void an_reach_park(Compiler *c);
+void an_reach_settle(Compiler *c);
 int sym_block_open(Compiler *c, int id);
 int sym_block_arms(Compiler *c, int id, const char *name, int by, int lo, int hi);
 int desugar_open_sym_block(Compiler *c);
@@ -2071,6 +2087,8 @@ void refuse_initialize_call_value(Compiler *c);
 void refuse_readonly_global_write(Compiler *c);
 void mark_overtaken_class_vars(Compiler *c);
 void refine_literal_target_raises(Compiler *c);
+int exc_raise_node(NodeTable *nt, int rc, const char *cls, const char *msg, const char *name,
+                   long long line, long long file);   /* node rc becomes `raise cls, msg` */
 void refuse_cond_core_mixins(Compiler *c);   /* analyze_desugar.c: a builtin module's include or extend under a run-time condition */
 void refuse_conv_hook_at(Compiler *c, int site, int val, const char *hook);   /* analyze_desugar.c: one site of it */
 void refuse_conv_hook_sites(Compiler *c);   /* analyze_desugar.c: an implicit conversion a reopening's hook would not answer */

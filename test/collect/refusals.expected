@@ -676,6 +676,56 @@ spinel: 2 refusals, nothing written
 spinel: test/reject/body_extend_removed_attr.rb:11: Object#extend is not supported by AOT compilation: mixing a module into a live object needs a per-object method table. Use `include`/`prepend` in the class body instead (see docs/limitations.md)
 spinel: test/reject/body_extend_removed_attr.rb:17: undefined method 'x' for a Class: no class in the program defines a class method 'x' (NoMethodError)
 spinel: 2 refusals, nothing written
+== test/reject/body_include_builtin_comparable.rb [default] rc=1
+spinel: test/reject/body_include_builtin_comparable.rb:5: include in a method body of a module the run computes, a builtin module, or a module with a mixin hook (`included` or `append_features`) is not supported: the mixin takes effect only when the method runs, and the class's ancestry has no version for it. Write `include M` with a constant inside `class K ... end` instead (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/body_include_builtin_comparable.rb [promote] rc=1
+spinel: test/reject/body_include_builtin_comparable.rb:5: include in a method body of a module the run computes, a builtin module, or a module with a mixin hook (`included` or `append_features`) is not supported: the mixin takes effect only when the method runs, and the class's ancestry has no version for it. Write `include M` with a constant inside `class K ... end` instead (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/body_include_builtin_enumerable.rb [default] rc=1
+spinel: test/reject/body_include_builtin_enumerable.rb:3: include in a method body of a module the run computes, a builtin module, or a module with a mixin hook (`included` or `append_features`) is not supported: the mixin takes effect only when the method runs, and the class's ancestry has no version for it. Write `include M` with a constant inside `class K ... end` instead (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/body_include_builtin_enumerable.rb [promote] rc=1
+spinel: test/reject/body_include_builtin_enumerable.rb:3: include in a method body of a module the run computes, a builtin module, or a module with a mixin hook (`included` or `append_features`) is not supported: the mixin takes effect only when the method runs, and the class's ancestry has no version for it. Write `include M` with a constant inside `class K ... end` instead (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/body_include_builtin_method_class_eval_block.rb [default] rc=1
+spinel: test/reject/body_include_builtin_method_class_eval_block.rb:6: include in a method body of a module the run computes, a builtin module, or a module with a mixin hook (`included` or `append_features`) is not supported: the mixin takes effect only when the method runs, and the class's ancestry has no version for it. Write `include M` with a constant inside `class K ... end` instead (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/body_include_builtin_method_class_eval_block.rb [promote] rc=1
+spinel: test/reject/body_include_builtin_method_class_eval_block.rb:6: include in a method body of a module the run computes, a builtin module, or a module with a mixin hook (`included` or `append_features`) is not supported: the mixin takes effect only when the method runs, and the class's ancestry has no version for it. Write `include M` with a constant inside `class K ... end` instead (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/body_include_builtin_method_instance_eval_proc.rb [default] rc=1
+spinel: test/reject/body_include_builtin_method_instance_eval_proc.rb:6: include in a method body of a module the run computes, a builtin module, or a module with a mixin hook (`included` or `append_features`) is not supported: the mixin takes effect only when the method runs, and the class's ancestry has no version for it. Write `include M` with a constant inside `class K ... end` instead (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/body_include_builtin_method_instance_eval_proc.rb [promote] rc=1
+spinel: test/reject/body_include_builtin_method_instance_eval_proc.rb:6: include in a method body of a module the run computes, a builtin module, or a module with a mixin hook (`included` or `append_features`) is not supported: the mixin takes effect only when the method runs, and the class's ancestry has no version for it. Write `include M` with a constant inside `class K ... end` instead (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/body_include_builtin_through_alias.rb [default] rc=1
+spinel: test/reject/body_include_builtin_through_alias.rb:4: include in a method body of a module the run computes, a builtin module, or a module with a mixin hook (`included` or `append_features`) is not supported: the mixin takes effect only when the method runs, and the class's ancestry has no version for it. Write `include M` with a constant inside `class K ... end` instead (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/body_include_builtin_through_alias.rb [promote] rc=1
+spinel: test/reject/body_include_builtin_through_alias.rb:4: include in a method body of a module the run computes, a builtin module, or a module with a mixin hook (`included` or `append_features`) is not supported: the mixin takes effect only when the method runs, and the class's ancestry has no version for it. Write `include M` with a constant inside `class K ... end` instead (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/body_include_computed_constants_module.rb [default] rc=1
+spinel: test/reject/body_include_computed_constants_module.rb:6: include in a method body of a module the run computes, a builtin module, or a module with a mixin hook (`included` or `append_features`) is not supported: the mixin takes effect only when the method runs, and the class's ancestry has no version for it. Write `include M` with a constant inside `class K ... end` instead (see docs/limitations.md)
+spinel: test/reject/body_include_computed_constants_module.rb:9: warning: uninitialized constant K::X: defined nowhere in the program (raises NameError when reached)
+spinel: 1 refusal, nothing written
+== test/reject/body_include_computed_constants_module.rb [promote] rc=1
+spinel: test/reject/body_include_computed_constants_module.rb:6: include in a method body of a module the run computes, a builtin module, or a module with a mixin hook (`included` or `append_features`) is not supported: the mixin takes effect only when the method runs, and the class's ancestry has no version for it. Write `include M` with a constant inside `class K ... end` instead (see docs/limitations.md)
+spinel: test/reject/body_include_computed_constants_module.rb:9: warning: uninitialized constant K::X: defined nowhere in the program (raises NameError when reached)
+spinel: 1 refusal, nothing written
+== test/reject/body_include_computed_module.rb [default] rc=1
+spinel: test/reject/body_include_computed_module.rb:6: include in a method body of a module the run computes, a builtin module, or a module with a mixin hook (`included` or `append_features`) is not supported: the mixin takes effect only when the method runs, and the class's ancestry has no version for it. Write `include M` with a constant inside `class K ... end` instead (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/body_include_computed_module.rb [promote] rc=1
+spinel: test/reject/body_include_computed_module.rb:6: include in a method body of a module the run computes, a builtin module, or a module with a mixin hook (`included` or `append_features`) is not supported: the mixin takes effect only when the method runs, and the class's ancestry has no version for it. Write `include M` with a constant inside `class K ... end` instead (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/body_include_hook_module.rb [default] rc=1
+spinel: test/reject/body_include_hook_module.rb:7: include in a method body of a module the run computes, a builtin module, or a module with a mixin hook (`included` or `append_features`) is not supported: the mixin takes effect only when the method runs, and the class's ancestry has no version for it. Write `include M` with a constant inside `class K ... end` instead (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/body_include_hook_module.rb [promote] rc=1
+spinel: test/reject/body_include_hook_module.rb:7: include in a method body of a module the run computes, a builtin module, or a module with a mixin hook (`included` or `append_features`) is not supported: the mixin takes effect only when the method runs, and the class's ancestry has no version for it. Write `include M` with a constant inside `class K ... end` instead (see docs/limitations.md)
+spinel: 1 refusal, nothing written
 == test/reject/body_mixin_each_alias_element.rb [default] rc=1
 spinel: test/reject/body_mixin_each_alias_element.rb:6: a mixin of a module a block parameter holds, in a class body, is not supported unless the list is an Array literal of constants, or a constant the program writes once (the mixin is resolved at compile time)
 == test/reject/body_mixin_each_alias_element.rb [promote] rc=1
@@ -804,6 +854,18 @@ spinel: test/reject/body_mixin_each_unseen_list.rb:4: a mixin of a module a bloc
 spinel: test/reject/body_mixin_splat_unfrozen_list.rb:5: `include` of a module named by an expression, not a constant, is not supported (the mixin is resolved at compile time)
 == test/reject/body_mixin_splat_unfrozen_list.rb [promote] rc=1
 spinel: test/reject/body_mixin_splat_unfrozen_list.rb:5: `include` of a module named by an expression, not a constant, is not supported (the mixin is resolved at compile time)
+== test/reject/body_prepend_computed_module.rb [default] rc=1
+spinel: test/reject/body_prepend_computed_module.rb:4: prepend in a method body of a module the run computes, a builtin module, or a module with a mixin hook (`prepended` or `prepend_features`) is not supported: the mixin takes effect only when the method runs, and the class's ancestry has no version for it. Write `prepend M` with a constant inside `class K ... end` instead (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/body_prepend_computed_module.rb [promote] rc=1
+spinel: test/reject/body_prepend_computed_module.rb:4: prepend in a method body of a module the run computes, a builtin module, or a module with a mixin hook (`prepended` or `prepend_features`) is not supported: the mixin takes effect only when the method runs, and the class's ancestry has no version for it. Write `prepend M` with a constant inside `class K ... end` instead (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/body_prepend_hook_module.rb [default] rc=1
+spinel: test/reject/body_prepend_hook_module.rb:6: prepend in a method body of a module the run computes, a builtin module, or a module with a mixin hook (`prepended` or `prepend_features`) is not supported: the mixin takes effect only when the method runs, and the class's ancestry has no version for it. Write `prepend M` with a constant inside `class K ... end` instead (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/body_prepend_hook_module.rb [promote] rc=1
+spinel: test/reject/body_prepend_hook_module.rb:6: prepend in a method body of a module the run computes, a builtin module, or a module with a mixin hook (`prepended` or `prepend_features`) is not supported: the mixin takes effect only when the method runs, and the class's ancestry has no version for it. Write `prepend M` with a constant inside `class K ... end` instead (see docs/limitations.md)
+spinel: 1 refusal, nothing written
 == test/reject/body_sg_prepend_module_undefs_own_name.rb [default] rc=1
 spinel: test/reject/body_sg_prepend_module_undefs_own_name.rb:12: an include or prepend in a `class << self` inside a method is supported only in a class method of a class with no subclass or of a module, with modules the program defines that have no hook for it, and that nothing else extends the class with later or in a method; write it in the class body instead
 spinel: 1 refusal, nothing written
@@ -2718,24 +2780,6 @@ spinel: 1 refusal, nothing written
 == test/reject/comparable_copy_unplain_mixin_kernel_name.rb [promote] rc=1
 spinel: test/reject/comparable_copy_unplain_mixin_kernel_name.rb:18: unsupported puts argument: node N (CallNode `qa`) recv=StringNode/ty6 argc=0
 spinel: 1 refusal, nothing written
-== test/reject/compare_by_identity_chained.rb [default] rc=1
-spinel: test/reject/compare_by_identity_chained.rb:8: unsupported Hash#compare_by_identity (identity-keyed hashing): its answer is used as another name for the hash: node N (CallNode `compare_by_identity`) recv=LocalVariableReadNode/ty27 argc=0
-spinel: 1 refusal, nothing written
-== test/reject/compare_by_identity_chained.rb [promote] rc=1
-spinel: test/reject/compare_by_identity_chained.rb:8: unsupported Hash#compare_by_identity (identity-keyed hashing): its answer is used as another name for the hash: node N (CallNode `compare_by_identity`) recv=LocalVariableReadNode/ty27 argc=0
-spinel: 1 refusal, nothing written
-== test/reject/compare_by_identity_chained_aset.rb [default] rc=1
-spinel: test/reject/compare_by_identity_chained_aset.rb:4: unsupported Hash#compare_by_identity (identity-keyed hashing): its answer is used as another name for the hash: node N (CallNode `compare_by_identity`) recv=LocalVariableReadNode/ty27 argc=0
-spinel: 1 refusal, nothing written
-== test/reject/compare_by_identity_chained_aset.rb [promote] rc=1
-spinel: test/reject/compare_by_identity_chained_aset.rb:4: unsupported Hash#compare_by_identity (identity-keyed hashing): its answer is used as another name for the hash: node N (CallNode `compare_by_identity`) recv=LocalVariableReadNode/ty27 argc=0
-spinel: 1 refusal, nothing written
-== test/reject/compare_by_identity_chained_boxed.rb [default] rc=1
-spinel: test/reject/compare_by_identity_chained_boxed.rb:4: unsupported Hash#compare_by_identity (identity-keyed hashing): node N (CallNode `compare_by_identity`) recv=CallNode/ty49 argc=0
-spinel: 1 refusal, nothing written
-== test/reject/compare_by_identity_chained_boxed.rb [promote] rc=1
-spinel: test/reject/compare_by_identity_chained_boxed.rb:4: unsupported Hash#compare_by_identity (identity-keyed hashing): node N (CallNode `compare_by_identity`) recv=CallNode/ty49 argc=0
-spinel: 1 refusal, nothing written
 == test/reject/complex_bignum_component.rb [default] rc=1
 spinel: test/reject/complex_bignum_component.rb:7: a Complex component given an Integer past 64 bits, which no conversion keeps in its sp_float slot
 spinel: 1 refusal, nothing written
@@ -2901,12 +2945,6 @@ spinel: test/reject/cond_builtin_reopen_block_def.rb:6: a def under a condition 
 spinel: 1 refusal, nothing written
 == test/reject/cond_builtin_reopen_block_def.rb [promote] rc=1
 spinel: test/reject/cond_builtin_reopen_block_def.rb:6: a def under a condition only the run time decides, of a name another method answers (a builtin's, another def's or an accessor's), is not supported: which one answers when the branch did not run is not known at compile time; see docs/limitations.md
-spinel: 1 refusal, nothing written
-== test/reject/cond_def_module_function_split.rb [default] rc=1
-spinel: unsupported call: node N (CallNode `m#__cond1`) recv=-/ty-1 argc=0
-spinel: 1 refusal, nothing written
-== test/reject/cond_def_module_function_split.rb [promote] rc=1
-spinel: unsupported call: node N (CallNode `m#__cond1`) recv=-/ty-1 argc=0
 spinel: 1 refusal, nothing written
 == test/reject/cond_include_module_brings_math.rb [default] rc=1
 spinel: test/reject/cond_include_module_brings_math.rb:9: include of the module Mid, which brings the builtin module Math, under a condition only the run time decides is not supported where the ancestry does not hold it already: the ancestry and Math's methods would answer as if it had not run; include it unconditionally (see docs/limitations.md)
@@ -4326,6 +4364,38 @@ spinel: 1 refusal, nothing written
 spinel: test/reject/mixin_feature_hook_assigns_param_before_super.rb:14: a mixin hook that assigns to its parameter ahead of its super
 == test/reject/mixin_feature_hook_assigns_param_before_super.rb [promote] rc=1
 spinel: test/reject/mixin_feature_hook_assigns_param_before_super.rb:14: a mixin hook that assigns to its parameter ahead of its super
+== test/reject/mixin_feature_hook_def_under_condition.rb [default] rc=1
+spinel: test/reject/mixin_feature_hook_def_under_condition.rb:10: an append_features or prepend_features hook that defines a method, for a mixin under a condition only the run time decides: the method would be there whether the mixin ran or not
+== test/reject/mixin_feature_hook_def_under_condition.rb [promote] rc=1
+spinel: test/reject/mixin_feature_hook_def_under_condition.rb:10: an append_features or prepend_features hook that defines a method, for a mixin under a condition only the run time decides: the method would be there whether the mixin ran or not
+== test/reject/mixin_hook_def_aliased_new.rb [default] rc=1
+spinel: test/reject/mixin_hook_def_aliased_new.rb:24: a mixin hook that defines a method, for a mixin in a block that may not run it: the method would be there whether the mixin ran or not
+== test/reject/mixin_hook_def_aliased_new.rb [promote] rc=1
+spinel: test/reject/mixin_hook_def_aliased_new.rb:24: a mixin hook that defines a method, for a mixin in a block that may not run it: the method would be there whether the mixin ran or not
+== test/reject/mixin_hook_def_begin_rescue.rb [default] rc=1
+spinel: test/reject/mixin_hook_def_begin_rescue.rb:11: a mixin hook that defines a method, for a mixin that may not run, other than one under a plain `if` or `unless` of a class body or the top level (a case arm, a loop, a block, a begin body with a rescue, a value, or another hook): the method would be there whether the mixin ran or not
+== test/reject/mixin_hook_def_begin_rescue.rb [promote] rc=1
+spinel: test/reject/mixin_hook_def_begin_rescue.rb:11: a mixin hook that defines a method, for a mixin that may not run, other than one under a plain `if` or `unless` of a class body or the top level (a case arm, a loop, a block, a begin body with a rescue, a value, or another hook): the method would be there whether the mixin ran or not
+== test/reject/mixin_hook_def_block_next.rb [default] rc=1
+spinel: test/reject/mixin_hook_def_block_next.rb:10: a mixin hook that defines a method, for a mixin in a block that may not run it: the method would be there whether the mixin ran or not
+== test/reject/mixin_hook_def_block_next.rb [promote] rc=1
+spinel: test/reject/mixin_hook_def_block_next.rb:10: a mixin hook that defines a method, for a mixin in a block that may not run it: the method would be there whether the mixin ran or not
+== test/reject/mixin_hook_def_case_when.rb [default] rc=1
+spinel: test/reject/mixin_hook_def_case_when.rb:9: a mixin hook that defines a method, for a mixin that may not run, other than one under a plain `if` or `unless` of a class body or the top level (a case arm, a loop, a block, a begin body with a rescue, a value, or another hook): the method would be there whether the mixin ran or not
+== test/reject/mixin_hook_def_case_when.rb [promote] rc=1
+spinel: test/reject/mixin_hook_def_case_when.rb:9: a mixin hook that defines a method, for a mixin that may not run, other than one under a plain `if` or `unless` of a class body or the top level (a case arm, a loop, a block, a begin body with a rescue, a value, or another hook): the method would be there whether the mixin ran or not
+== test/reject/mixin_hook_def_in_block.rb [default] rc=1
+spinel: test/reject/mixin_hook_def_in_block.rb:8: a mixin hook that defines a method, for a mixin in a block that may not run it: the method would be there whether the mixin ran or not
+== test/reject/mixin_hook_def_in_block.rb [promote] rc=1
+spinel: test/reject/mixin_hook_def_in_block.rb:8: a mixin hook that defines a method, for a mixin in a block that may not run it: the method would be there whether the mixin ran or not
+== test/reject/mixin_hook_def_local_may_hold_base.rb [default] rc=1
+spinel: test/reject/mixin_hook_def_local_may_hold_base.rb:14: a mixin hook that defines a method, for a mixin in a block that may not run it: the method would be there whether the mixin ran or not
+== test/reject/mixin_hook_def_local_may_hold_base.rb [promote] rc=1
+spinel: test/reject/mixin_hook_def_local_may_hold_base.rb:14: a mixin hook that defines a method, for a mixin in a block that may not run it: the method would be there whether the mixin ran or not
+== test/reject/mixin_hook_def_nested_hook.rb [default] rc=1
+spinel: test/reject/mixin_hook_def_nested_hook.rb:5: a mixin hook that defines a method, for a mixin that may not run, other than one under a plain `if` or `unless` of a class body or the top level (a case arm, a loop, a block, a begin body with a rescue, a value, or another hook): the method would be there whether the mixin ran or not
+== test/reject/mixin_hook_def_nested_hook.rb [promote] rc=1
+spinel: test/reject/mixin_hook_def_nested_hook.rb:5: a mixin hook that defines a method, for a mixin that may not run, other than one under a plain `if` or `unless` of a class body or the top level (a case arm, a loop, a block, a begin body with a rescue, a value, or another hook): the method would be there whether the mixin ran or not
 == test/reject/mixin_hook_sclass_assigns_param.rb [default] rc=1
 spinel: test/reject/mixin_hook_sclass_assigns_param.rb:11: a mixin hook that assigns to its parameter, for an include or prepend in a `class << self` body
 == test/reject/mixin_hook_sclass_assigns_param.rb [promote] rc=1
@@ -5218,12 +5288,6 @@ spinel: test/reject/slice_after_endless_step.rb:2: a run grouping with a block (
 spinel: test/reject/splat_file_own_to_a_nil.rb:6: an implicit conversion of a value of class File through File#to_a, which the program redefines, is not supported: the conversion would not call it; call to_a explicitly here (see docs/limitations.md)
 == test/reject/splat_file_own_to_a_nil.rb [promote] rc=1
 spinel: test/reject/splat_file_own_to_a_nil.rb:6: an implicit conversion of a value of class File through File#to_a, which the program redefines, is not supported: the conversion would not call it; call to_a explicitly here (see docs/limitations.md)
-== test/reject/stdout_reassigned_pp.rb [default] rc=1
-spinel: test/reject/stdout_reassigned_pp.rb:6: unsupported pp while the program reassigns $stdout (puts, print, printf and p without a splat or block argument write through it): node N (CallNode `pp`) recv=-/ty-1 argc=1 arg0ty18
-spinel: 1 refusal, nothing written
-== test/reject/stdout_reassigned_pp.rb [promote] rc=1
-spinel: test/reject/stdout_reassigned_pp.rb:6: unsupported pp while the program reassigns $stdout (puts, print, printf and p without a splat or block argument write through it): node N (CallNode `pp`) recv=-/ty-1 argc=1 arg0ty18
-spinel: 1 refusal, nothing written
 == test/reject/string_array_count_false_to_str.rb [default] rc=1
 spinel: test/reject/string_array_count_false_to_str.rb:7: comparing a String with a value of class FalseClass, for which the program defines to_str, is not supported: the compare would not ask that value for its == (see docs/limitations.md)
 == test/reject/string_array_count_false_to_str.rb [promote] rc=1

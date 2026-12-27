@@ -2149,6 +2149,23 @@ sp_RbVal sp_process_rlim_const(int k) {
 #endif
   return sp_rlimit_box(RLIM_INFINITY);
 }
+/* IO::SEEK_DATA (0) and SEEK_HOLE (1), and whether this system has them */
+int sp_File_seek_defined(int hole) {
+  (void)hole;
+#if defined(SEEK_DATA) && defined(SEEK_HOLE)
+  return 1;
+#else
+  return 0;
+#endif
+}
+sp_int sp_File_seek_const(int hole) {
+#if defined(SEEK_DATA) && defined(SEEK_HOLE)
+  return hole ? SEEK_HOLE : SEEK_DATA;
+#else
+  sp_raise_cls("NameError", hole ? "uninitialized constant IO::SEEK_HOLE" : "uninitialized constant IO::SEEK_DATA");
+  return 0;
+#endif
+}
 int sp_process_rlim_defined(int k) {
 #ifdef RLIM_SAVED_MAX
   (void)k;
@@ -2827,9 +2844,13 @@ sp_bool sp_poly_cbi_p(sp_RbVal v) {
     switch (v.cls_id) {
     case SP_BUILTIN_STR_INT_HASH: case SP_BUILTIN_STR_STR_HASH:
     case SP_BUILTIN_INT_STR_HASH: case SP_BUILTIN_STR_POLY_HASH:
-    case SP_BUILTIN_SYM_POLY_HASH: case SP_BUILTIN_POLY_POLY_HASH:
     case SP_BUILTIN_INT_INT_HASH:
       return FALSE;
+    /* (the two kinds that carry the identity mode answer it) */
+    case SP_BUILTIN_SYM_POLY_HASH: case SP_BUILTIN_POLY_POLY_HASH: {
+      extern sp_bool sp_poly_hash_ident(sp_RbVal v);   /* lib/sp_poly_cold.c */
+      return sp_poly_hash_ident(v);
+    }
     default: break;
     }
   }
@@ -4325,11 +4346,18 @@ sp_RbVal sp_File_ungetc(sp_File *f, sp_RbVal v) {
 }
 sp_int sp_File_sysseek(sp_File *f, sp_int off, sp_int whence) {
   SP_IO_OPEN(f);
-  int w = (whence == 0) ? SEEK_SET : (whence == 1) ? SEEK_CUR : (whence == 2) ? SEEK_END :
-#ifdef SEEK_DATA
-          (whence == 3) ? SEEK_DATA : (whence == 4) ? SEEK_HOLE :
+  int w = (whence == 0) ? SEEK_SET : (whence == 1) ? SEEK_CUR : (whence == 2) ? SEEK_END : -1;
+#if defined(SEEK_DATA) && defined(SEEK_HOLE)
+  if (whence == SEEK_DATA || whence == SEEK_HOLE) {
+    sp_io_write_settle(f);
+    int fd = sp_io_fd_use(f);
+    off_t at = lseek(fd, (off_t)off, (int)whence);
+    sp_io_fd_unuse(f);
+    if (at < 0) sp_io_raise_path_errno(f, "rb_io_sysseek");
+    off = (sp_int)at;
+    w = SEEK_SET;
+  }
 #endif
-          -1;
   if (w == -1) { errno = EINVAL; sp_io_raise_path_errno(f, "rb_io_sysseek"); }
   if (sp_io_seek(f, (off_t)off, w) != 0) sp_io_raise_path_errno(f, "rb_io_sysseek");
   return sp_File_tell(f);   /* (with a use of the stream) */
@@ -5603,12 +5631,13 @@ sp_Enumerator *sp_Enumerator_clone(sp_Enumerator *e) {SP_GC_ROOT(e);
 /* find(ifnone)'s Enumerator: a new one over what the receiver's each
    answered, from its start and with no size. The answered one may be an
    object the program holds, so it is left as it is. */
-sp_Enumerator *sp_enum_sizeless_copy(sp_Enumerator *e) {SP_GC_ROOT(e);
+sp_Enumerator *sp_enum_sizeless_copy(sp_Enumerator *e, sp_RbVal ifnone) {SP_GC_ROOT(e); SP_GC_ROOT_RBVAL(ifnone);
   if (!e) return e;
   sp_Enumerator *d = sp_Enumerator_dup(e);
   d->frozen = FALSE; d->size_nil = TRUE; d->cursor = 0; d->peeked = FALSE;
   d->fib = NULL; d->gen_finished = FALSE; d->gen_result = sp_box_nil();
   d->feed = sp_box_nil(); d->has_feed = FALSE;
+  d->has_ifnone = TRUE; d->ifnone = ifnone;
   return d;
 }
 /* Public dup clears frozen state; internal walkers keep raw copies. */
@@ -5648,6 +5677,7 @@ void sp_Enumerator_scan(void *p) {
   if (e->walk_buf) sp_gc_mark(e->walk_buf);
   if (e->walk_of) sp_gc_mark(e->walk_of);
   if (e->insp_meth) { sp_mark_rbval(e->insp_src); sp_mark_rbval(e->insp_arg); }
+  if (e->has_ifnone) sp_mark_rbval(e->ifnone);
 }
 sp_Enumerator *sp_enum_with_src(sp_Enumerator *e, sp_RbVal src, const char *meth) { sp_gc_wb((void*)e);
   e->source = src;
@@ -6213,11 +6243,12 @@ sp_Enumerator *sp_Enumerator_cycle_gen_n(sp_Enumerator *e, sp_int n) {
   sp_Enumerator *r = sp_enum_derived(e, sp_enum_cycle_pull, n, TRUE, sp_box_nil());
   return r;
 }
-/* A blockless cycle(n) over an Array: the Array is read as it is walked, each round as long as it is by then */
+/* A blockless cycle or cycle(n) over an Array: the Array is read as it is walked, each round as long as it is by then */
 typedef struct {
   sp_EnumDirect direct;
   sp_RbVal ary;
   sp_int rounds, left, i;
+  sp_bool endless;   /* no count: left is 1 until the Array has nothing to repeat */
 } sp_AryCycleRun;
 sp_int sp_enum_ary_len(sp_RbVal a);
 sp_RbVal sp_enum_ary_at(sp_RbVal a, sp_int i);
@@ -6225,10 +6256,10 @@ static void sp_ary_cycle_scan(void *p) {
   sp_AryCycleRun *run = (sp_AryCycleRun *)p;
   sp_mark_rbval(run->direct.last); sp_mark_rbval(run->ary);
 }
-static sp_AryCycleRun *sp_ary_cycle_run(sp_RbVal ary, sp_int n);
+static sp_AryCycleRun *sp_ary_cycle_run(sp_RbVal ary, sp_int n, sp_bool endless);
 static sp_EnumDirect *sp_ary_cycle_fresh(sp_EnumDirect *direct) {
   sp_AryCycleRun *source = (sp_AryCycleRun *)direct;
-  return &sp_ary_cycle_run(source->ary, source->rounds)->direct;
+  return &sp_ary_cycle_run(source->ary, source->rounds, source->endless)->direct;
 }
 static sp_EnumRunStep sp_ary_cycle_pull(sp_EnumDirect *direct, sp_RbVal feed, sp_RbVal *out) {
   (void)feed;
@@ -6236,34 +6267,35 @@ static sp_EnumRunStep sp_ary_cycle_pull(sp_EnumDirect *direct, sp_RbVal feed, sp
   sp_int len = sp_enum_ary_len(run->ary);
   if (run->i > 0 && run->i >= len) {   /* the round is over */
     run->i = 0;
-    run->left--;
+    if (!run->endless) run->left--;
   }
   if (len <= 0 || run->left <= 0) { run->left = 0; *out = sp_box_nil(); return SP_ENUM_RUN_RETURN; }
   *out = sp_enum_ary_at(run->ary, run->i++);
   return SP_ENUM_RUN_YIELD;
 }
-static sp_AryCycleRun *sp_ary_cycle_run(sp_RbVal ary, sp_int n) {
+static sp_AryCycleRun *sp_ary_cycle_run(sp_RbVal ary, sp_int n, sp_bool endless) {
   SP_GC_ROOT_RBVAL(ary);
   sp_AryCycleRun *run = (sp_AryCycleRun *)sp_gc_alloc(sizeof *run, NULL, sp_ary_cycle_scan);
   run->direct.fresh = sp_ary_cycle_fresh;
   run->direct.pull = sp_ary_cycle_pull;
   run->direct.last = sp_box_nil();
-  run->ary = ary; run->rounds = run->left = n;
+  run->ary = ary; run->rounds = run->left = n; run->endless = endless;
   return run;
 }
-sp_Enumerator *sp_enum_ary_cycle(sp_RbVal ary, sp_int n) {
+sp_Enumerator *sp_enum_ary_cycle(sp_RbVal ary, sp_int n, sp_bool endless) {
   SP_GC_ROOT_RBVAL(ary);
-  sp_AryCycleRun *run = sp_ary_cycle_run(ary, n);
+  sp_AryCycleRun *run = sp_ary_cycle_run(ary, endless ? 1 : n, endless);
   SP_GC_ROOT(run);
   sp_Enumerator *e = sp_Enumerator_new_direct(&run->direct, sp_box_nil());
   SP_GC_ROOT(e);
-  return sp_enum_with_src(e, ary, sp_sprintf("cycle(%lld)", (long long)n));
+  return sp_enum_with_src(e, ary, endless ? SPL("cycle") : sp_sprintf("cycle(%lld)", (long long)n));
 }
 /* its size, from the Array's length now */
 static sp_RbVal sp_ary_cycle_size(sp_Enumerator *e) {
   const sp_AryCycleRun *run = (const sp_AryCycleRun *)e->gen_cap;
   sp_int len = sp_enum_ary_len(run->ary), n = run->rounds, z;
   if (len <= 0 || n <= 0) return sp_box_int(0);
+  if (run->endless) return sp_box_float(INFINITY);
   if (!__builtin_mul_overflow(len, n, &z)) return sp_box_int(z);
   sp_Bigint *b = sp_bigint_new_int(len); SP_GC_ROOT(b);
   sp_Bigint *m = sp_bigint_new_int(n);
@@ -8223,6 +8255,7 @@ sp_StrIntHash *sp_gc_stat(void) {
   sp_StrIntHash_set(stats, SPL("threshold"), (sp_int)sp_gc_threshold);
   sp_StrIntHash_set(stats, SPL("cycle"), (sp_int)sp_gc_cycle);
   sp_StrIntHash_set(stats, SPL("full_runs"), (sp_int)sp_gc_full_runs);
+  sp_StrIntHash_set(stats, SPL("retired_bytes"), (sp_int)sp_fd_retired_held());
   sp_StrIntHash_set(stats, SPL("remembered"), (sp_int)sp_gc_nremembered);
   sp_StrIntHash_set(stats, SPL("remembered_peak"), (sp_int)sp_gc_rem_peak);
   return stats;
@@ -8853,12 +8886,16 @@ sp_StrArray *sp_get_loaded_features(void) {
   return sp_loaded_features_cache;
 }
 sp_StrArray *sp_load_path_cache = NULL;
+void (*sp_load_path_hook)(void) = NULL;
+int sp_load_path_read = 0;
 sp_StrArray *sp_get_load_path(void) {
   if (!sp_load_path_cache) {
     sp_load_path_cache = sp_StrArray_new();   /* (marked from here: the seeds allocate) */
     for (int i = 0; i < sp_load_seed_n; i++)
       sp_StrArray_push_e(sp_load_path_cache, sp_String_new_shared(sp_sprintf("%s", sp_load_seed_dirs[i])));
   }
+  if (sp_load_path_hook) sp_load_path_hook();
+  sp_load_path_read = 1;
   return sp_load_path_cache;
 }
 /* Ensure a current readable stream, or return 0 at total end of input.
@@ -10072,7 +10109,8 @@ sp_bool sp_str_re_match_p_at(mrb_regexp_pattern *pat, const char *str, sp_int cp
 /* Issue #910: sub(string, hash) -- literal-substring pattern
    with a hash replacement. Replaces only the first match. */
 const char *sp_str_sub_str_str_hash(const char *str, const char *pat, sp_StrStrHash *h) {SP_GC_ROOT_STR(pat);SP_GC_ROOT(h);SP_GC_ROOT_STR(str);
-  if (!str || !pat) return str;
+  if (!pat) sp_re_nil_pattern();
+  if (!str) return str;
   size_t slen = sp_str_byte_len(str), plen = sp_str_byte_len(pat);
   const char *found = sp_bytestr(str, slen, pat, plen);
   if (!found) { if (sp_re_track_last) sp_re_clear_last_match(); return str; }
@@ -10097,7 +10135,8 @@ const char *sp_str_sub_str_str_hash(const char *str, const char *pat, sp_StrStrH
    An empty pattern matches at every character boundary -- every byte of a
    binary String -- as CRuby's does. */
 const char *sp_str_gsub_str_str_hash(const char *str, const char *pat, sp_StrStrHash *h) {SP_GC_ROOT_STR(pat);SP_GC_ROOT(h);SP_GC_ROOT_STR(str);
-  if (!str || !pat) return str;
+  if (!pat) sp_re_nil_pattern();
+  if (!str) return str;
   size_t slen = sp_str_byte_len(str), plen = sp_str_byte_len(pat);
   const char *rep = (h && sp_StrStrHash_has_key(h, pat)) ? sp_StrStrHash_get(h, pat) : &("\xff" "")[1];
   if (!rep) rep = &("\xff" "")[1];

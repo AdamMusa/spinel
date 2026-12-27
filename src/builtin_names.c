@@ -2110,6 +2110,9 @@ BownKind builtin_owner_kind(const char *owner) {
   return BOWN_OTHER;
 }
 /* Does CRuby's method tables hold class or module name, in a library the program has? */
+int builtin_methods_named(const char *cls) {
+  return cls && (bmt_find(cls) || builtin_core_class_slot(cls) >= 0 || is_builtin_reopen_name(cls));
+}
 int builtin_table_known(const char *name) {
   const BuiltinMethodTable *t = bmt_find(name);
   return t && (t->flags & bmt_loaded());
@@ -3873,6 +3876,12 @@ int is_native_class_name(const char *n) {
 int is_plain_builtin_superclass(int id) {
   const BuiltinClass *r = builtin_class_by_id(id);
   return r && (r->flags & (BC_PLAIN | BC_EXCEPTION)) != 0;
+}
+
+/* Has the builtin class of cls_id `id` a method m of its own? */
+int builtin_class_id_has(int id, const char *m) {
+  const BuiltinClass *r = builtin_class_by_id(id);
+  return r && builtin_method_known(r->name, m);
 }
 
 /* The reflection calls (is_method_name_reflection) whose name argument is
