@@ -1771,7 +1771,8 @@ static SP_TLS unsigned char *sp_rw_frames;
 static SP_TLS size_t sp_rw_top;
 #define SP_RW_ALIGN(n) (((n) + 7u) & ~(size_t)7u)
 void *sp_rw_push(const sp_rw_desc *d) {
-  size_t data = SP_RW_ALIGN(d->size), total = 8 + data + 8;
+  /* a record: the locals (d->size, rounded up to 8), then its descriptor, which gives a rewind its size */
+  size_t data = SP_RW_ALIGN(d->size), total = data + sizeof d;
   if (sp_rw_len + total > sp_rw_cap) {
     size_t nc = sp_rw_cap ? sp_rw_cap * 2 : 1024;
     while (nc < sp_rw_len + total) nc *= 2;
@@ -1780,29 +1781,21 @@ void *sp_rw_push(const sp_rw_desc *d) {
     sp_rw_cap = nc;
   }
   unsigned char *r = sp_rw_buf + sp_rw_len;
-  memcpy(r, &d, sizeof d);
-  memset(r + 8, 0, data);
-  unsigned long long t = total;
-  memcpy(r + 8 + data, &t, 8);
+  memset(r, 0, data);
+  memcpy(r + data, &d, sizeof d);
   sp_rw_len += total;
-  return r + 8;
+  return r;
 }
 void *sp_rw_pop(const sp_rw_desc *d) {
-  if (!sp_rw_frames || sp_rw_top < 16) { fprintf(stderr, "spinel: stackless fiber: no frame to rewind into (%s)\n", d->name); abort(); }
-  unsigned long long t;
-  memcpy(&t, sp_rw_frames + sp_rw_top - 8, 8);
-  unsigned char *r = sp_rw_frames + sp_rw_top - t;
+  if (!sp_rw_frames || sp_rw_top < sizeof d) { fprintf(stderr, "spinel: stackless fiber: no frame to rewind into (%s)\n", d->name); abort(); }
   const sp_rw_desc *rd;
-  memcpy(&rd, r, sizeof rd);
+  memcpy(&rd, sp_rw_frames + sp_rw_top - sizeof rd, sizeof rd);
   if (rd != d) { fprintf(stderr, "spinel: stackless fiber: rewind into %s found %s's frame\n", d->name, rd->name); abort(); }
-  sp_rw_top -= (size_t)t;
-  return r + 8;
+  sp_rw_top -= SP_RW_ALIGN(d->size) + sizeof d;
+  return sp_rw_frames + sp_rw_top;
 }
 /* the locals one record holds that the collector traces */
-static void sp_rw_mark_record(const unsigned char *r) {
-  const sp_rw_desc *d;
-  memcpy(&d, r, sizeof d);
-  const unsigned char *data = r + 8;
+static void sp_rw_mark_record(const sp_rw_desc *d, const unsigned char *data) {
   for (unsigned i = 0; i < d->n; i++) {
     const unsigned char *slot = data + d->off[i];
     if (d->kind[i] == SP_RW_KIND_PTR) { void *o; memcpy(&o, slot, sizeof o); if (o) sp_gc_mark(o); }
@@ -1811,12 +1804,13 @@ static void sp_rw_mark_record(const unsigned char *r) {
   }
 }
 static void sp_rw_mark_span(const unsigned char *base, size_t len) {
-  while (len >= 16) {
-    unsigned long long t;
-    memcpy(&t, base + len - 8, 8);
-    if (t > len) break;
-    sp_rw_mark_record(base + len - t);
-    len -= (size_t)t;
+  while (len >= sizeof(void *)) {
+    const sp_rw_desc *d;
+    memcpy(&d, base + len - sizeof d, sizeof d);
+    size_t total = SP_RW_ALIGN(d->size) + sizeof d;
+    if (total > len) break;
+    sp_rw_mark_record(d, base + len - total);
+    len -= total;
   }
 }
 /* an unwind in progress: its records are the only place some objects are held until the frames object is made */
