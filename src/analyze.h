@@ -151,6 +151,10 @@ void an_nil_facts(Compiler *c);
    emission (emit_begin, RescueModifierNode) and volatile qualification
    (is_setjmp_construct, scope_emits_setjmp, begin_volatile_names). */
 void an_raise_facts(Compiler *c);
+/* stackless parking, P0: --park-report (analyze_park.c) */
+void an_park_facts(Compiler *c);
+extern int g_park_report;
+extern const char *g_park_seeds, *g_park_roots;
 int an_expr_may_raise(Compiler *c, int id);
 int an_begin_elides_setjmp(const Compiler *c, int id);
 int an_begin_else_dead(Compiler *c, int id);   /* analyze_infer.c: the body ends in a raise, so the else never runs */

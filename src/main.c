@@ -1546,6 +1546,9 @@ static int parse_cli_opts(int argc, char **argv, CliOpts *o, int *exit_code) {
     /* keep the per-root registration (one cleanup-attribute root per local)
        instead of the per-function root frame: the same bisecting hatch. */
     else if (sp_streq(a, "--no-root-frame")) { g_no_root_frame = 1; i++; }
+    else if (sp_streq(a, "--park-report")) { g_park_report = 1; i++; }
+    else if (!strncmp(a, "--park-seed=", 12)) { g_park_report = 1; g_park_seeds = a + 12; i++; }
+    else if (!strncmp(a, "--park-root=", 12)) { g_park_report = 1; g_park_roots = a + 12; i++; }
     else if (sp_streq(a, "--force")) { g_force_overwrite = 1; i++; }
     else if (sp_streq(a, "--inline-hot"))    { g_inline_hot = 1; i++; }
     /* Compile without forcing the small leaf methods inline: a smaller binary
