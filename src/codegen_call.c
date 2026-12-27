@@ -10385,6 +10385,15 @@ static int pd_disabled(void) {
   return v;
 }
 
+/* memmem(3), which glibc before 2.38 declares only under _GNU_SOURCE: the
+   compiler did not build on such a system (RHEL 8, Debian 11, Ubuntu 22.04) */
+static int pd_contains(const char *h, size_t hn, const char *n, size_t nn) {
+  if (nn == 0) return 1;
+  for (size_t i = 0; i + nn <= hn; i++)
+    if (h[i] == n[0] && memcmp(h + i, n, nn) == 0) return 1;
+  return 0;
+}
+
 static int pd_idch(char ch) { return ch == '_' || (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'); }
 
 static int pd_lookup_or_add(const char *key, const char *nm_key, int *is_new) {
@@ -10500,7 +10509,7 @@ static int pd_region_temps(const char *r, size_t rn, int line_ok, int **tnum_out
           if (len < 60) {
             for (int f = 0; f < 2 && !found; f++) {
               int dl = snprintf(dk, sizeof dk, f ? " %.*s[] = " : " %.*s = ", (int)len, w);
-              found = memmem(r, rn, dk, (size_t)dl) != NULL;
+              found = pd_contains(r, rn, dk, (size_t)dl);
             }
           }
           al = found;
