@@ -77,7 +77,13 @@ typedef struct sp_Fiber{sp_fiber_ctx ctx;sp_fiber_ctx caller_ctx;char*stack;size
   void *tsan_fiber;                 /* __tsan fiber handle for this coroutine */
   struct sp_Fiber *caller_fiber;    /* who switched into us (the swap-out target) */
 #endif
-unsigned char asking_name;/* inside a class method name a NoMethodError text asks (sp_nomethod_user_class_name) */}sp_Fiber;
+unsigned char asking_name;/* inside a class method name a NoMethodError text asks (sp_nomethod_user_class_name) */
+  /* a stackless fiber (--stackless-fibers): no stack of its own; its body runs on its resumer's stack, and a park
+     leaves the frames of the functions between the body and Fiber.yield in sl_frames (sl_len bytes of records) */
+  unsigned char stackless;
+  void *sl_frames;
+  unsigned sl_len;
+}sp_Fiber;
 /* A thread's fiber is done with its stack once its body has returned and the
    worker has switched off it: the stack goes back to the cache (sp_fiber.c). */
 void sp_fiber_release_stack(sp_Fiber *f);
@@ -108,6 +114,22 @@ void      sp_fiber_publish_current_roots(void);
    parked worker's root fiber and live resumer chains. */
 void      sp_fiber_mark_roots(sp_Fiber *f);
 void      sp_fiber_mark_chain(sp_Fiber *f);   /* f and every resumer waiting on it (#4525) */
+
+/* ---- stackless fibers (--stackless-fibers) ----
+   A function the compiler transforms tests sp_rw after each call that may park. While unwinding, it pushes a record
+   of its live locals (sp_rw_push, by a descriptor of the record's layout) and returns; Fiber.yield in a stackless
+   fiber starts the unwind. When the fiber is resumed its body is called again in rewind mode: each function pops its
+   record (sp_rw_pop), restores its locals and goes back to the call it parked in, down to Fiber.yield, which ends the
+   rewind with the resume value. */
+enum { SP_RW_NORMAL = 0, SP_RW_UNWIND = 1, SP_RW_REWIND = 2 };
+extern SP_TLS int sp_rw;
+enum { SP_RW_KIND_PTR = 1, SP_RW_KIND_RBVAL = 2, SP_RW_KIND_STR = 3 };
+typedef struct sp_rw_desc { unsigned size; unsigned n; const unsigned *off; const unsigned char *kind; const char *name; } sp_rw_desc;
+void *sp_rw_push(const sp_rw_desc *d);
+void *sp_rw_pop(const sp_rw_desc *d);
+sp_Fiber *sp_Fiber_new_stackless(void (*body)(sp_Fiber *));
+/* bytes held by a parked stackless fiber: its record and its frames (for measurement) */
+size_t sp_fiber_stackless_bytes(sp_Fiber *f);
 
 /* Public Fiber API (called from the generated TU). */
 sp_Fiber *sp_Fiber_new(void (*body)(sp_Fiber *));

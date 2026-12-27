@@ -11205,6 +11205,122 @@ static void restore_function_handlers(EnsureCtx *saved) {
   free(saved);
 }
 
+/* ---- stackless fibers: a transformed function (--stackless-fibers) ----------------------------------------------
+   A function the plan transforms (park_scope_transformed, or a stackless Fiber.new body) keeps its locals in a
+   record while its fiber is parked. After its declarations: the record's layout (a struct of the locals' own types),
+   and on a rewind (sp_rw == SP_RW_REWIND) the restore of its locals from the record sp_rw_pop gives back and a jump
+   to the label of the statement whose call parked (_sp_rsK, park_stmt_label). Each call that may park is wrapped:
+   while unwinding it sets _sp_site and goes to _sp_spill, at the function's end, which pushes the record and
+   returns. A rewind re-issues the call: its arguments are plain reads (the plan's rule), and the callee, rewinding
+   too, takes its own locals back. */
+int g_rw_on;
+int g_rw_void_site = -1;
+static unsigned char g_rw_wrapped[512], g_rw_labelled[512];
+static int g_rw_max;
+static char **g_rw_var; static unsigned char *g_rw_kind; static int g_rw_nvar, g_rw_cvar;
+static size_t g_rw_cases_at;
+static const char *g_rw_fname;
+static int rw_ident_char(char ch) { return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'; }
+static void rw_var_add(const char *p, size_t n) {
+  for (int i = 0; i < g_rw_nvar; i++) if (strlen(g_rw_var[i]) == n && !strncmp(g_rw_var[i], p, n)) return;
+  if (g_rw_nvar == g_rw_cvar) {
+    g_rw_cvar = g_rw_cvar ? g_rw_cvar * 2 : 32;
+    g_rw_var = sp_xrealloc(g_rw_var, sizeof(char *) * (size_t)g_rw_cvar);
+    g_rw_kind = sp_xrealloc(g_rw_kind, (size_t)g_rw_cvar);
+  }
+  char *v = sp_xmalloc(n + 1); memcpy(v, p, n); v[n] = 0;
+  g_rw_var[g_rw_nvar] = v; g_rw_kind[g_rw_nvar++] = 0;
+}
+/* the function's own variables in text: lv_*, _cell_*, and self where it is one */
+static void rw_vars_scan(const char *t, size_t len, int with_self) {
+  for (size_t i = 0; i < len; i++) {
+    if (i > 0 && rw_ident_char(t[i - 1])) continue;
+    size_t j = i;
+    while (j < len && rw_ident_char(t[j])) j++;
+    size_t n = j - i;
+    if ((n > 3 && !strncmp(t + i, "lv_", 3)) || (n > 6 && !strncmp(t + i, "_cell_", 6)) ||
+        (with_self && n == 4 && !strncmp(t + i, "self", 4)))
+      rw_var_add(t + i, n);
+    if (j > i) i = j - 1;
+  }
+}
+/* how the collector traces each, by the root the prologue gives it */
+static void rw_kinds_scan(const char *t, size_t len) {
+  static const struct { const char *pre; unsigned char kind; } roots[] = {
+    { "SP_GC_ROOT_RBVAL(", 2 }, { "SP_GC_ROOT_STR(", 3 }, { "SP_GC_ROOT(", 1 } };
+  for (int v = 0; v < g_rw_nvar; v++)
+    for (size_t r = 0; r < sizeof roots / sizeof *roots && !g_rw_kind[v]; r++) {
+      char pat[256];
+      snprintf(pat, sizeof pat, "%s%s)", roots[r].pre, g_rw_var[v]);
+      size_t pl = strlen(pat);
+      for (size_t i = 0; i + pl <= len; i++) if (!memcmp(t + i, pat, pl)) { g_rw_kind[v] = roots[r].kind; break; }
+    }
+}
+static void rw_begin(Buf *b, const char *fname, const char *sig, size_t siglen, size_t pro_off, int with_self) {
+  g_rw_on = 1; g_rw_max = 0; g_rw_void_site = -1; g_rw_fname = fname;
+  memset(g_rw_wrapped, 0, sizeof g_rw_wrapped); memset(g_rw_labelled, 0, sizeof g_rw_labelled);
+  for (int i = 0; i < g_rw_nvar; i++) free(g_rw_var[i]);
+  g_rw_nvar = 0;
+  if (sig) rw_vars_scan(sig, siglen, with_self);
+  rw_vars_scan(b->p + pro_off, b->len - pro_off, with_self);
+  rw_kinds_scan(b->p + pro_off, b->len - pro_off);
+  buf_puts(b, "    struct _sp_rec { int site;");
+  for (int i = 0; i < g_rw_nvar; i++) buf_printf(b, " __typeof__(%s) v%d;", g_rw_var[i], i);
+  buf_puts(b, " };\n    static const unsigned _sp_off[] = { 0");
+  int nk = 0;
+  for (int i = 0; i < g_rw_nvar; i++) if (g_rw_kind[i]) { buf_printf(b, ", offsetof(struct _sp_rec, v%d)", i); nk++; }
+  buf_puts(b, " };\n    static const unsigned char _sp_kind[] = { 0");
+  for (int i = 0; i < g_rw_nvar; i++) if (g_rw_kind[i]) buf_printf(b, ", %d", g_rw_kind[i]);
+  buf_printf(b, " };\n    static const sp_rw_desc _sp_desc = { sizeof(struct _sp_rec), %d, _sp_off + 1, _sp_kind + 1, \"%s\" };\n", nk, fname);
+  buf_puts(b, "    int _sp_site = 0; (void)_sp_site;\n");
+  buf_puts(b, "    if (SP_UNLIKELY(sp_rw == SP_RW_REWIND)) {\n      struct _sp_rec *_sp_r = (struct _sp_rec *)sp_rw_pop(&_sp_desc);\n");
+  for (int i = 0; i < g_rw_nvar; i++) buf_printf(b, "      memcpy((void *)&%s, &_sp_r->v%d, sizeof %s);\n", g_rw_var[i], i, g_rw_var[i]);
+  buf_puts(b, "      switch (_sp_r->site) {");
+  g_rw_cases_at = b->len;
+  buf_puts(b, " default: abort(); }\n    }\n");
+}
+static void rw_end(Compiler *c, Buf *b, const char *ret_stmt, int def_node) {
+  /* every labelled statement's call wrapped, and every wrapped call labelled */
+  for (int k = 1; k <= g_rw_max; k++)
+    if (g_rw_wrapped[k] != g_rw_labelled[k]) {
+      fprintf(stderr, "spinel: --stackless-fibers: site %d of %s is %s (internal error)\n", k, g_rw_fname,
+              g_rw_wrapped[k] ? "not labelled" : "not instrumented");
+      exit(1);
+    }
+  Buf cases = {0};
+  for (int k = 1; k <= g_rw_max; k++) if (g_rw_labelled[k]) buf_printf(&cases, " case %d: goto _sp_rs%d;", k, k);
+  if (cases.len) buf_insert_at(b, g_rw_cases_at, cases.p);
+  free(cases.p);
+  buf_printf(b, "    %s   /* (the normal end: _sp_spill is reached only by a goto) */\n", ret_stmt);
+  buf_puts(b, "  _sp_spill: {\n    struct _sp_rec *_sp_w = (struct _sp_rec *)sp_rw_push(&_sp_desc);\n    _sp_w->site = _sp_site;\n");
+  for (int i = 0; i < g_rw_nvar; i++) buf_printf(b, "    memcpy(&_sp_w->v%d, (const void *)&%s, sizeof %s);\n", i, g_rw_var[i], g_rw_var[i]);
+  buf_printf(b, "    %s\n  }\n", ret_stmt);
+  (void)c; (void)def_node;
+  g_rw_on = 0;
+}
+/* (codegen_stmt.c) a statement a site's call is re-issued from */
+void rw_label_stmt(Compiler *c, int id, Buf *b) {
+  int k = park_stmt_label(c, id);
+  if (!k || k >= (int)sizeof g_rw_labelled || g_rw_labelled[k]) return;
+  g_rw_labelled[k] = 1;
+  if (k > g_rw_max) g_rw_max = k;
+  buf_printf(b, "  _sp_rs%d: ;\n", k);
+}
+/* (codegen_expr.c) a site's call: the test after it */
+int rw_wrap_begin(Compiler *c, int id, Buf *b) {
+  int k = park_site_index(c, id);
+  if (!k || k >= (int)sizeof g_rw_wrapped) return 0;
+  g_rw_wrapped[k] = 1;
+  if (k > g_rw_max) g_rw_max = k;
+  if (id == g_rw_void_site) buf_puts(b, "({ (void)(");
+  else buf_printf(b, "({ __auto_type _sr%d = (", k);
+  return k;
+}
+void rw_wrap_end(int id, int k, Buf *b) {
+  if (id == g_rw_void_site) buf_printf(b, "); if (SP_UNLIKELY(sp_rw == SP_RW_UNWIND)) { _sp_site = %d; goto _sp_spill; } })", k);
+  else buf_printf(b, "); if (SP_UNLIKELY(sp_rw == SP_RW_UNWIND)) { _sp_site = %d; goto _sp_spill; } _sr%d; })", k, k);
+}
+
 static void emit_method(Compiler *c, Scope *s, Buf *b, int loop_callee) {
   { char grp[UNIT_TAG_MAX];
     /* the unit is named after the function, past its sp_ */
@@ -11409,6 +11525,8 @@ static void emit_method(Compiler *c, Scope *s, Buf *b, int loop_callee) {
   /* and for a delivered Signal.trap */
   if (sig_polls() && poll_scope_on_cycle(c, (int)(s - c->scopes)) && !poll_pure_method(c, (int)(s - c->scopes)))
     buf_printf(b, "    %s;\n", sig_poll_stmt());
+  int rw = g_stackless_fibers && park_scope_transformed(c, (int)(s - c->scopes));
+  if (rw) rw_begin(b, mc_method(c, s), b->p + sig_off, sig_end - sig_off, gc_save_off, 1);
   EnsureCtx *handlers = enter_function_handlers();
   g_cg.self.emitting_class_id = s->class_id;
   /* A proc form holds its block as a real parameter and lowers `yield` to a
@@ -11509,6 +11627,12 @@ static void emit_method(Compiler *c, Scope *s, Buf *b, int loop_callee) {
     buf_puts(b, "  return ");
     buf_printf(b, "%s;\n", method_ret_zero(c, s));
   }
+  if (rw) {
+    char ret[512];
+    if (is_void) snprintf(ret, sizeof ret, "return;");
+    else snprintf(ret, sizeof ret, "return %s;", method_ret_zero(c, s));
+    rw_end(c, b, ret, s->def_node);
+  }
   cg_frame_leave(&sv_cg);
   restore_function_handlers(handlers);
   free(ypr9.p);
@@ -11521,7 +11645,7 @@ static void emit_method(Compiler *c, Scope *s, Buf *b, int loop_callee) {
   if (!g_no_root_elision) unused_roots_take_back(c, s, b, gc_save_off);
   if (!g_no_root_elision) gc_roots_take_back(c, s, b, gc_save_off);
   const char *site = decide_method_site(c, s);
-  int context = loop_callee && !rh_wrap && !s->is_ext_entry && !poll_pure_wrapped(c, s->idx) && !method_inline_force(c, s) &&
+  int context = loop_callee && !rh_wrap && !rw && !s->is_ext_entry && !poll_pure_wrapped(c, s->idx) && !method_inline_force(c, s) &&
                 !method_noinline_sjlj(c, s) && !fi_body_has_loop(c, s->body, 0);
   int frame = g_no_root_frame ? GC_NO_FRAME : gc_frame_build_with_context(c, b, gc_save_off + gc_save_len, site, context);
   if (frame == GC_FRAME_WITH_CONTEXT) {
@@ -12890,6 +13014,7 @@ static void fiber_emit_body_tail(const FiberCtx *F, Buf *pb) {
     return;
   }
   int last = bb[bn - 1];
+  if (g_rw_on) rw_label_stmt(c, last, pb);
   Repr lr = repr_of(c, last);
   TyKind lty = lr.as_ty;
   if (F->as_gen && stmt_is_yielder_push(c, last, F->bp0)) {
@@ -12960,7 +13085,7 @@ static void fiber_emit_creation(const FiberCtx *F, int size_node, Buf *b) {
     if (!F->as_gen) {
       tf = ++g_tmp;
       emit_indent(g_pre, g_indent);
-      buf_printf(g_pre, "sp_Fiber *_t%d = sp_Fiber_new(%s);\n", tf, F->fname);
+      buf_printf(g_pre, "sp_Fiber *_t%d = %s(%s);\n", tf, g_stackless_fibers && park_fiber_stackless(F->c, F->id) ? "sp_Fiber_new_stackless" : "sp_Fiber_new", F->fname);
       emit_indent(g_pre, g_indent);
       buf_printf(g_pre, "SP_GC_ROOT(_t%d);\n", tf);
     }
@@ -13006,7 +13131,7 @@ static void fiber_emit_creation(const FiberCtx *F, int size_node, Buf *b) {
     buf_printf(b, "_t%d", tf);
   }
   else {
-    buf_printf(b, "sp_Fiber_new(%s)", F->fname);
+    buf_printf(b, "%s(%s)", g_stackless_fibers && park_fiber_stackless(F->c, F->id) ? "sp_Fiber_new_stackless" : "sp_Fiber_new", F->fname);
   }
 }
 
@@ -13079,6 +13204,8 @@ static void emit_fiber_new_here(Compiler *c, int id, Buf *b, int as_gen, int siz
 
   fiber_emit_body_prologue(&F, &fib_locals, &fib_decls, &fib_dlocals, pb);
   free(fib_locals.v); free(fib_decls.v); free(fib_dlocals.v);
+  int rw = g_stackless_fibers && !as_gen && park_fiber_stackless(c, id);
+  if (rw) rw_begin(pb, F.fname, NULL, 0, fib_frame_ins, 1);
 
   /* A yield in this body reaches the lowered method's block through the cell (#3355). */
   g_cg.loop.c_depth = 0;
@@ -13090,6 +13217,7 @@ static void emit_fiber_new_here(Compiler *c, int id, Buf *b, int as_gen, int siz
     if (yblv && yblv->is_cell && nameset_has(&F.caps, ybn)) g_cg.fn.yblk_celled = 1;
   }
   fiber_emit_body_tail(&F, pb);
+  if (rw) rw_end(c, pb, "return;", -1);
 
   buf_puts(pb, "}\n");
   if (!g_no_root_frame) gc_frame_build(c, pb, fib_frame_ins, decide_node_site(c->nt, id));

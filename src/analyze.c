@@ -69601,6 +69601,7 @@ void analyze_program(Compiler *c) {
   /* whole-program conservative nothrow / may_raise facts for setjmp elision */
   AN_PHASE("raise_facts", an_raise_facts(c));
   if (g_park_report) AN_PHASE("park_facts", an_park_facts(c));
+  if (g_stackless_fibers) AN_PHASE("park_plan", an_park_plan(c));
   if (elab_check_on(c)) elab_check_visibility(c);
   sp_timing_end(tm_an, "analysis", "");
 }

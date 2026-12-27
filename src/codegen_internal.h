@@ -4324,6 +4324,11 @@ int proc_slot_is_ptr(TyKind t);
 int proc_body_has_yield(Compiler *c, int id);
 int proc_body_calls_block(Compiler *c, int id);   /* a yield, or a call of the method's own &blk */
 int scope_creates_returning_proc(Compiler *c, int si);
+/* --stackless-fibers: the transform of a function (codegen.c) */
+extern int g_rw_on, g_rw_void_site;
+void rw_label_stmt(Compiler *c, int id, Buf *b);
+int rw_wrap_begin(Compiler *c, int id, Buf *b);
+void rw_wrap_end(int id, int k, Buf *b);
 int fiber_body_uses_self(Compiler *c, int id);
 /* Does the visibility check a call of a guarded name writes read self as the caller's class (dedit_caller)? */
 int dedit_site_reads_self(Compiler *c, int id);

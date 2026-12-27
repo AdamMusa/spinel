@@ -155,6 +155,13 @@ void an_raise_facts(Compiler *c);
 void an_park_facts(Compiler *c);
 extern int g_park_report;
 extern const char *g_park_seeds, *g_park_roots;
+/* --stackless-fibers: the plan (analyze_park.c) codegen reads */
+extern int g_stackless_fibers;
+void an_park_plan(Compiler *c);
+int park_fiber_stackless(Compiler *c, int call);
+int park_scope_transformed(Compiler *c, int si);
+int park_site_index(Compiler *c, int node);
+int park_stmt_label(Compiler *c, int node);
 int an_expr_may_raise(Compiler *c, int id);
 int an_begin_elides_setjmp(const Compiler *c, int id);
 int an_begin_else_dead(Compiler *c, int id);   /* analyze_infer.c: the body ends in a raise, so the else never runs */

@@ -1324,3 +1324,175 @@ void an_park_facts(Compiler *c) {
   free(p.blk_of); free(p.blk_node); free(p.blk_call); free(p.blk_kind); free(p.names);
   free(p.tbuf); free(p.pf_src); free(p.stamp); free(p.poly_call); free(p.ew); free(p.ebk); free(p.ef); free(p.et); free(p.es); free(p.seed); free(p.seed_site); free(p.op); free(p.roots);
 }
+
+/* ---- the plan --stackless-fibers acts on ------------------------------------
+   For each Fiber.new body: its closure (the functions between it and the park points it reaches), checked against
+   what the transform handles today. A body whose closure passes runs stackless; its functions are transformed, and
+   each call in them that may park is a site, labelled at the statement that re-issues it on a rewind. Any other
+   body stays a fiber with a stack. */
+int g_stackless_fibers = 0;
+static unsigned char *pl_fiber_ok;   /* [nn] Fiber.new call nodes that are stackless */
+static unsigned char *pl_xform;      /* [ns] method scopes transformed */
+static int *pl_site;                 /* [nn] call node -> its site number in its function (1..), 0 */
+static int *pl_label;                /* [nn] statement node -> the site number labelled before it, 0 */
+static int pl_nn, pl_ns;
+
+int park_fiber_stackless(Compiler *c, int call) { (void)c; return pl_fiber_ok && call >= 0 && call < pl_nn && pl_fiber_ok[call]; }
+int park_scope_transformed(Compiler *c, int si) { (void)c; return pl_xform && si >= 0 && si < pl_ns && pl_xform[si]; }
+int park_site_index(Compiler *c, int node) { (void)c; return pl_site && node >= 0 && node < pl_nn ? pl_site[node] : 0; }
+int park_stmt_label(Compiler *c, int node) { (void)c; return pl_label && node >= 0 && node < pl_nn ? pl_label[node] : 0; }
+
+static int pl_pure(const NodeTable *nt, int n) {
+  if (n < 0) return 1;
+  switch (nt_kind(nt, n)) {
+    case NK_LocalVariableReadNode: case NK_InstanceVariableReadNode: case NK_SelfNode: case NK_IntegerNode:
+    case NK_FloatNode: case NK_StringNode: case NK_SymbolNode: case NK_NilNode: case NK_TrueNode: case NK_FalseNode:
+    case NK_ConstantReadNode: case NK_ConstantPathNode:
+      return 1;
+    default: return 0;
+  }
+}
+static int pl_has_kind_except(PK *p, int n, int site, int anc_only, const int *anc, int nanc) {
+  /* (any call, yield or super in the subtree at n but the site and its ancestors) */
+  const NodeTable *nt = p->nt;
+  if (n < 0) return 0;
+  NodeKind k = nt_kind(nt, n);
+  if (n != site && (k == NK_CallNode || k == NK_YieldNode || nt_is_super_kind(k))) {
+    int is_anc = 0;
+    for (int i = 0; i < nanc; i++) if (anc[i] == n) is_anc = 1;
+    if (!is_anc) return 1;
+  }
+  if (n == site) return 0;   /* (the site's own arguments are checked as pure) */
+  if (k == NK_BlockNode || k == NK_LambdaNode || k == NK_DefNode) return 1;
+  int ch;
+  for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); ) if (pl_has_kind_except(p, ch, site, anc_only, anc, nanc)) return 1;
+  return 0;
+}
+/* The statement a rewind re-issues site n from, or -1 where the transform cannot (a site in an expression with other
+   effects ahead of it, in a block, under a rescue or an ensure); root: the function's body node */
+static int pl_site_stmt(PK *p, int n, int root) {
+  const NodeTable *nt = p->nt;
+  if (nt_ref(nt, n, "block") >= 0) return -1;
+  if (!pl_pure(nt, nt_ref(nt, n, "receiver"))) return -1;
+  int args = nt_ref(nt, n, "arguments"), ac = 0;
+  const int *av = args >= 0 ? nt_arr(nt, args, "arguments", &ac) : NULL;
+  for (int i = 0; i < ac; i++) if (!pl_pure(nt, av[i])) return -1;
+  int anc[64], nanc = 0, stmt = -1, x = n, region = -1;
+  for (int q = p->par[x]; q >= 0; x = q, q = p->par[q]) {
+    NodeKind qk = nt_kind(nt, q);
+    if (qk == NK_StatementsNode) { stmt = x; region = x; break; }
+    if ((qk == NK_IfNode || qk == NK_UnlessNode || qk == NK_WhileNode || qk == NK_UntilNode) && nt_ref(nt, q, "predicate") == x) { stmt = q; region = x; break; }
+    if (qk == NK_CallNode || qk == NK_ArgumentsNode || qk == NK_LocalVariableWriteNode || qk == NK_InstanceVariableWriteNode ||
+        qk == NK_ParenthesesNode || qk == NK_ReturnNode) {
+      if (qk == NK_CallNode && nanc < 64) anc[nanc++] = q;
+      continue;
+    }
+    return -1;
+  }
+  if (stmt < 0) return -1;
+  if (pl_has_kind_except(p, region, n, 1, anc, nanc)) return -1;
+  /* the statement's own nesting, up to the body: plain control flow only */
+  for (int y = stmt, q = p->par[y]; q >= 0 && y != root; y = q, q = p->par[q]) {
+    NodeKind qk = nt_kind(nt, q);
+    if (q == root) break;
+    if (qk == NK_StatementsNode || qk == NK_IfNode || qk == NK_UnlessNode || qk == NK_ElseNode || qk == NK_WhileNode || qk == NK_UntilNode) continue;
+    if (qk == NK_DefNode || (qk == NK_BlockNode && q == root)) break;
+    return -1;
+  }
+  return stmt;
+}
+
+void an_park_plan(Compiler *c) {
+  if (!g_stackless_fibers) return;
+  PK p;
+  memset(&p, 0, sizeof p);
+  p.c = c; p.nt = c->nt; p.par = comp_parent_map(c); p.ns = c->nscopes;
+  pk_build(&p);
+  int nn = p.nt->count;
+  free(pl_fiber_ok); free(pl_xform); free(pl_site); free(pl_label);
+  pl_nn = nn; pl_ns = p.ns;
+  pl_fiber_ok = sp_xcalloc((size_t)nn + 1, 1);
+  pl_xform = sp_xcalloc((size_t)p.ns + 1, 1);
+  pl_site = sp_xcalloc((size_t)nn + 1, sizeof(int));
+  pl_label = sp_xcalloc((size_t)nn + 1, sizeof(int));
+  int *roff, *radj, *reid, *off, *adj, *eid;
+  pk_csr(&p, 1, &roff, &radj, &reid);
+  pk_csr(&p, 0, &off, &adj, &eid);
+  unsigned char *cut = sp_xcalloc((size_t)p.ne + 1, 1), *mp = sp_xmalloc((size_t)p.nv + 1), *re = sp_xmalloc((size_t)p.nv + 1);
+  int *q = sp_xmalloc(sizeof(int) * ((size_t)p.nv + 1)), nf, nsites;
+  int *own = sp_xmalloc(sizeof(int) * ((size_t)nn + 1));
+  for (int n = 0; n < nn; n++) own[n] = c->nscope[n] >= 0 ? pk_owner(&p, n) : -1;
+  unsigned char *cand = sp_xcalloc((size_t)p.procs + 1, 1);
+  int *site_of = sp_xcalloc((size_t)nn + 1, sizeof(int));   /* call node -> its statement + 1, while a root is judged */
+  const char *verbose = getenv("SPINEL_STACKLESS_VERBOSE");
+  for (int r = 0; r < p.nroots; r++) {
+    int root = p.roots[r];
+    if (root < p.ns) continue;   /* (only a Fiber.new body is a stackless root) */
+    pk_closure(&p, root, cut, off, adj, eid, roff, radj, reid, mp, re, q, &nf, &nsites);
+    const char *why = NULL; int why_at = -1;
+    if (!(mp[root])) why = "never parks";
+    /* blockers: as the report judges them */
+    for (int i = 0; i < p.nop && !why; i++) {
+      PkOpaque *o = &p.op[i];
+      if (!re[o->owner]) continue;
+      int parks = 0;
+      if (o->kind == OP_ANY) parks = 1;
+      else if (o->kind == OP_NAMES) { int cnt; pk_names_of(&p, p.names[o->arg].name, &cnt); for (int j = 0; j < cnt; j++) parks |= mp[p.names[o->arg + j].scope] & 1; }
+      else if (o->kind == OP_BLOCK) parks = mp[o->arg] & 1;
+      else if (o->kind == OP_PROCS) parks = mp[p.procs] & 1;
+      if (parks) { why = o->why; why_at = o->site; }
+    }
+    memset(cand, 0, (size_t)p.procs + 1);
+    for (int v = 0; v < p.procs && !why; v++) {
+      if (!re[v] || !mp[v] || !pk_is_fn_node(&p, v)) continue;
+      if (v >= p.ns && v != root) { why = "a proc or a block of its own would be transformed"; why_at = p.blk_node[v - p.ns]; break; }
+      if (v < p.ns) {
+        const Scope *m = &c->scopes[v];
+        if (m->env_host || m->is_proc_form || m->is_lowered_yield || m->entry != ENTRY_NONE || m->versioned || m->is_ext_entry ||
+            scope_creates_returning_proc(c, v)) { why = "a method the transform does not handle yet (a proc form, an env, a proc-return frame, a version)"; why_at = m->def_node; break; }
+      }
+      cand[v] = 1;
+    }
+    /* each site of each function: its statement */
+    for (int n = 0; n < nn && !why; n++) {
+      int o = own[n];
+      if (o < 0 || o >= p.procs || !cand[o]) continue;
+      if (nt_kind(p.nt, n) != NK_CallNode) continue;
+      int is_site = pk_is_fiber_yield(p.nt, n) || pk_in_list(g_park_seeds, nt_str(p.nt, n, "name"));
+      for (int k = off[o]; k < off[o + 1] && !is_site; k++) if (p.es[eid[k]] == n && (mp[adj[k]] & 1)) is_site = 1;
+      if (!is_site) continue;
+      if (c->nscope[n] != (o < p.ns ? o : c->nscope[p.blk_node[o - p.ns]])) { why = "a site in code spliced from another method"; why_at = n; break; }
+      int body = o < p.ns ? c->scopes[o].body : nt_ref(p.nt, p.blk_node[o - p.ns], "body");
+      int st = pl_site_stmt(&p, n, body);
+      if (st < 0) { why = "a site the transform cannot re-issue (inside an expression with other calls, a block, or a rescue)"; why_at = n; break; }
+      if (site_of[st]) { why = "two sites in one statement"; why_at = n; break; }
+      site_of[st] = n + 1;
+    }
+    if (verbose) {
+      char lab[512]; pk_label(&p, root, lab, sizeof lab);
+      if (why) { char at[256] = "-"; if (why_at >= 0) pk_site(&p, why_at, at, sizeof at); fprintf(stderr, "stackless: %s stays stackful: %s (%s)\n", lab, why, at); }
+      else fprintf(stderr, "stackless: %s is stackless (%d functions, %d sites)\n", lab, nf, nsites);
+    }
+    if (!why) {
+      pl_fiber_ok[p.blk_call[root - p.ns]] = 1;
+      for (int v = 0; v < p.ns; v++) if (cand[v]) pl_xform[v] = 1;
+      /* number the sites per function, and label their statements */
+      for (int st = 0; st < nn; st++) {
+        if (!site_of[st]) continue;
+        int n = site_of[st] - 1, o = own[n];
+        if (!pl_site[n]) {
+          int k = 0;
+          for (int m2 = 0; m2 < nn; m2++) if (pl_site[m2] && own[m2] == o && pl_site[m2] > k) k = pl_site[m2];
+          pl_site[n] = k + 1;
+        }
+        pl_label[st] = pl_site[n];
+      }
+    }
+    memset(site_of, 0, sizeof(int) * ((size_t)nn + 1));
+  }
+  free(cut); free(mp); free(re); free(q); free(own); free(cand); free(site_of);
+  free(roff); free(radj); free(reid); free(off); free(adj); free(eid);
+  free(p.blk_of); free(p.blk_node); free(p.blk_call); free(p.blk_kind); free(p.names);
+  free(p.tbuf); free(p.pf_src); free(p.stamp); free(p.poly_call); free(p.ew); free(p.ebk);
+  free(p.ef); free(p.et); free(p.es); free(p.seed); free(p.seed_site); free(p.op); free(p.roots);
+}

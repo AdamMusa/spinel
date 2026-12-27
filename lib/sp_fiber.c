@@ -1063,7 +1063,8 @@ static sp_Fiber *sp_fiber_collecting = NULL;
 void sp_fiber_mark_chain(sp_Fiber*f){for(sp_Fiber*g=f;g;g=g->resumer){if(g==sp_fiber_current||g==sp_fiber_collecting)continue;if(g->stack)sp_gc_mark(g);/* a root fiber is a worker's native stack, not a heap object */sp_fiber_mark_roots(g);}}
 static void sp_mark_suspended_fibers(void){sp_fiber_collecting=sp_fiber_current;if(sp_fiber_current!=&sp_fiber_root)sp_fiber_mark_roots(&sp_fiber_root);if(sp_fiber_current)sp_fiber_mark_chain(sp_fiber_current->resumer);
   /* and the fiber a transferred one returns to, suspended in its transfer */
-  if(sp_fiber_current&&sp_fiber_current->return_to)sp_fiber_mark_chain(sp_fiber_current->return_to);}
+  if(sp_fiber_current&&sp_fiber_current->return_to)sp_fiber_mark_chain(sp_fiber_current->return_to);
+  { extern void sp_rw_mark_buffer(void); sp_rw_mark_buffer(); }}
 static void sp_fiber_install_gc_hook(void){if(!sp_gc_mark_suspended_fibers_hook)sp_gc_mark_suspended_fibers_hook=sp_mark_suspended_fibers;}
 /* ---- the fiber stack cache ----
  * A fiber's stack is a mapping of its own with a guard page below it, and
@@ -1178,7 +1179,7 @@ static void sp_Fiber_fin(void *p) {
   if (f->tsan_fiber) __tsan_destroy_fiber(f->tsan_fiber);
 #endif
 }
-static void sp_Fiber_scan(void*p){sp_Fiber*f=(sp_Fiber*)p;if(f->user_data)sp_gc_mark(f->user_data);if(f->storage)sp_gc_mark(f->storage);if(f->attrs)sp_gc_mark(f->attrs);if(f->tls)sp_gc_mark(f->tls);if(f->consumer)sp_gc_mark(f->consumer);if(f->return_to)sp_gc_mark(f->return_to);if(f->re_owner)sp_gc_mark(f->re_owner);sp_re_slot_mark(f->re_slot);
+static void sp_Fiber_scan(void*p){sp_Fiber*f=(sp_Fiber*)p;if(f->sl_frames)sp_gc_mark(f->sl_frames);if(f->user_data)sp_gc_mark(f->user_data);if(f->storage)sp_gc_mark(f->storage);if(f->attrs)sp_gc_mark(f->attrs);if(f->tls)sp_gc_mark(f->tls);if(f->consumer)sp_gc_mark(f->consumer);if(f->return_to)sp_gc_mark(f->return_to);if(f->re_owner)sp_gc_mark(f->re_owner);sp_re_slot_mark(f->re_slot);
   /* a reachable suspended fiber keeps what its stack holds (its published
      roots); the running one's roots are live, a dead one's are gone */
   if(f!=sp_fiber_collecting&&f!=sp_fiber_current&&f->state!=3)sp_fiber_mark_roots(f);}
@@ -1617,13 +1618,15 @@ static void sp_fiber_slots_enter(sp_Fiber *f, sp_Fiber *prev) {
   f->slots_in = f == &sp_fiber_root || f->thread_main ? NULL : f->walk ? prev->slots_in : f;
   sp_thread_slots_publish(f->slots_in);
 }
-sp_RbVal sp_Fiber_resume(sp_Fiber*f,sp_RbVal val){SP_GC_ROOT_RBVAL(val);SP_GC_ROOT(f);sp_fiber_check_thread(f);sp_fiber_check_resume(f);f->resumed_value=val;sp_Fiber*prev=sp_fiber_current;sp_fiber_re_switch(prev,f,1);sp_fiber_save_roots(prev);sp_fiber_restore_roots(f);if(!prev->exc_ctx)prev->exc_ctx=sp_exc_ctx_new();sp_exc_ctx_save(prev->exc_ctx);sp_exc_ctx_load(f->exc_ctx);f->resumer=prev;sp_fiber_slots_enter(f,prev);sp_fiber_current=f;SP_TSAN_SET_CALLER(f,prev);SP_TSAN_SWITCH(f);if(f->state==0){f->state=1;sp_ctx_make(&f->ctx,f->stack+sp_fiber_guard(),f->stack_size,sp_fiber_trampoline);sp_ctx_swap(&f->caller_ctx,&f->ctx);}
+static sp_RbVal sp_sfiber_resume(sp_Fiber *f, sp_RbVal val);
+sp_RbVal sp_Fiber_resume(sp_Fiber*f,sp_RbVal val){if(f->stackless)return sp_sfiber_resume(f,val);SP_GC_ROOT_RBVAL(val);SP_GC_ROOT(f);sp_fiber_check_thread(f);sp_fiber_check_resume(f);f->resumed_value=val;sp_Fiber*prev=sp_fiber_current;sp_fiber_re_switch(prev,f,1);sp_fiber_save_roots(prev);sp_fiber_restore_roots(f);if(!prev->exc_ctx)prev->exc_ctx=sp_exc_ctx_new();sp_exc_ctx_save(prev->exc_ctx);sp_exc_ctx_load(f->exc_ctx);f->resumer=prev;sp_fiber_slots_enter(f,prev);sp_fiber_current=f;SP_TSAN_SET_CALLER(f,prev);SP_TSAN_SWITCH(f);if(f->state==0){f->state=1;sp_ctx_make(&f->ctx,f->stack+sp_fiber_guard(),f->stack_size,sp_fiber_trampoline);sp_ctx_swap(&f->caller_ctx,&f->ctx);}
 else{f->state=1;sp_ctx_swap(&f->caller_ctx,&f->ctx);}f->resumer=NULL;sp_fiber_re_switch(f,prev,0);sp_exc_ctx_save(f->exc_ctx);sp_exc_ctx_load(prev->exc_ctx);if(f->state!=3)sp_fiber_save_roots(f);sp_fiber_restore_roots(prev);sp_fiber_current=prev;sp_thread_slots_publish(prev->slots_in);sp_fiber_reap_dead();if(f->raised){f->raised=0;const char*rc=f->raised_cls;const char*rm=f->raised_msg;void*ro=f->raised_obj;f->raised_cls=NULL;f->raised_msg=NULL;f->raised_obj=NULL;sp_fiber_reraise(rc,rm,ro);}return f->yielded_value;}
 /* Fiber.yield is only valid inside a fiber entered via #resume. The root fiber
    was never resumed, and a fiber entered via #transfer has no resumer to return
    to (its caller_ctx is unset) -- yielding from either would swap to a garbage
    context, so raise instead (matching CRuby's FiberError). */
-sp_RbVal sp_Fiber_yield(sp_RbVal val){SP_GC_ROOT_RBVAL(val);sp_Fiber*f=sp_fiber_current;if(f==&sp_fiber_root||f->transferred){sp_raise_cls("FiberError","attempt to yield on a not resumed fiber");}f->yielded_value=val;f->state=2;SP_TSAN_SWITCH(f->caller_fiber);sp_ctx_swap(&f->ctx,&f->caller_ctx);sp_fiber_reap_dead();if(!f->inject_defer&&SP_INJECT_PEEK(f)&&!sp_fiber_masked(f,f,0))sp_fiber_consume_inject(f);return f->resumed_value;}
+static sp_RbVal sp_sfiber_yield(sp_Fiber *f, sp_RbVal val);
+sp_RbVal sp_Fiber_yield(sp_RbVal val){if(sp_fiber_current&&sp_fiber_current->stackless)return sp_sfiber_yield(sp_fiber_current,val);SP_GC_ROOT_RBVAL(val);sp_Fiber*f=sp_fiber_current;if(f==&sp_fiber_root||f->transferred){sp_raise_cls("FiberError","attempt to yield on a not resumed fiber");}f->yielded_value=val;f->state=2;SP_TSAN_SWITCH(f->caller_fiber);sp_ctx_swap(&f->ctx,&f->caller_ctx);sp_fiber_reap_dead();if(!f->inject_defer&&SP_INJECT_PEEK(f)&&!sp_fiber_masked(f,f,0))sp_fiber_consume_inject(f);return f->resumed_value;}
 sp_bool sp_Fiber_alive(sp_Fiber*f){return f->state!=3;}
 /* A main fiber -- the root (no stack of its own) or a Thread's -- is
    blocking; a Fiber.new one only when asked to be. */
@@ -1754,3 +1757,141 @@ sp_RbVal sp_Fiber_transfer_catch(sp_Fiber*f,sp_Fiber*at,sp_RbVal val,int*out_rai
   *out_raised=f->raised;if(f->raised){f->raised=0;*out_cls=f->raised_cls;*out_msg=f->raised_msg;*out_obj=f->raised_obj;f->raised_cls=NULL;f->raised_msg=NULL;f->raised_obj=NULL;}return r;}
 
 void sp_mark_fiber_root_storage(void){if(sp_fiber_root.storage)sp_gc_mark(sp_fiber_root.storage);if(sp_fiber_root.attrs)sp_gc_mark(sp_fiber_root.attrs);sp_re_slot_mark(sp_fiber_root.re_slot);}
+
+
+/* ---- stackless fibers ------------------------------------------------------ */
+SP_TLS int sp_rw;
+/* The records of an unwind, pushed from the park point up: each is the descriptor, the locals (d->size, rounded up
+   to 8) and the record's whole size at its end, so a rewind pops them back from the end. */
+static SP_TLS unsigned char *sp_rw_buf;
+static SP_TLS size_t sp_rw_len, sp_rw_cap;
+/* the parked fiber's records a rewind pops from: the frames object and the end of the part not popped yet */
+static SP_TLS unsigned char *sp_rw_frames;
+static SP_TLS size_t sp_rw_top;
+#define SP_RW_ALIGN(n) (((n) + 7u) & ~(size_t)7u)
+void *sp_rw_push(const sp_rw_desc *d) {
+  size_t data = SP_RW_ALIGN(d->size), total = 8 + data + 8;
+  if (sp_rw_len + total > sp_rw_cap) {
+    size_t nc = sp_rw_cap ? sp_rw_cap * 2 : 1024;
+    while (nc < sp_rw_len + total) nc *= 2;
+    sp_rw_buf = (unsigned char *)realloc(sp_rw_buf, nc);
+    if (!sp_rw_buf) sp_oom_die();
+    sp_rw_cap = nc;
+  }
+  unsigned char *r = sp_rw_buf + sp_rw_len;
+  memcpy(r, &d, sizeof d);
+  memset(r + 8, 0, data);
+  unsigned long long t = total;
+  memcpy(r + 8 + data, &t, 8);
+  sp_rw_len += total;
+  return r + 8;
+}
+void *sp_rw_pop(const sp_rw_desc *d) {
+  if (!sp_rw_frames || sp_rw_top < 16) { fprintf(stderr, "spinel: stackless fiber: no frame to rewind into (%s)\n", d->name); abort(); }
+  unsigned long long t;
+  memcpy(&t, sp_rw_frames + sp_rw_top - 8, 8);
+  unsigned char *r = sp_rw_frames + sp_rw_top - t;
+  const sp_rw_desc *rd;
+  memcpy(&rd, r, sizeof rd);
+  if (rd != d) { fprintf(stderr, "spinel: stackless fiber: rewind into %s found %s's frame\n", d->name, rd->name); abort(); }
+  sp_rw_top -= (size_t)t;
+  return r + 8;
+}
+/* the locals one record holds that the collector traces */
+static void sp_rw_mark_record(const unsigned char *r) {
+  const sp_rw_desc *d;
+  memcpy(&d, r, sizeof d);
+  const unsigned char *data = r + 8;
+  for (unsigned i = 0; i < d->n; i++) {
+    const unsigned char *slot = data + d->off[i];
+    if (d->kind[i] == SP_RW_KIND_PTR) { void *o; memcpy(&o, slot, sizeof o); if (o) sp_gc_mark(o); }
+    else if (d->kind[i] == SP_RW_KIND_RBVAL) { sp_RbVal v; memcpy(&v, slot, sizeof v); sp_mark_rbval(v); }
+    else if (d->kind[i] == SP_RW_KIND_STR) { const char *str; memcpy(&str, slot, sizeof str); if (str) sp_mark_string(str); }
+  }
+}
+static void sp_rw_mark_span(const unsigned char *base, size_t len) {
+  while (len >= 16) {
+    unsigned long long t;
+    memcpy(&t, base + len - 8, 8);
+    if (t > len) break;
+    sp_rw_mark_record(base + len - t);
+    len -= (size_t)t;
+  }
+}
+/* an unwind in progress: its records are the only place some objects are held until the frames object is made */
+void sp_rw_mark_buffer(void) { if (sp_rw_len) sp_rw_mark_span(sp_rw_buf, sp_rw_len); }
+typedef struct { size_t len; unsigned char data[]; } sp_rw_frames_obj;
+static void sp_rw_frames_scan(void *p) { sp_rw_frames_obj *o = (sp_rw_frames_obj *)p; sp_rw_mark_span(o->data, o->len); }
+
+sp_Fiber *sp_Fiber_new_stackless(void (*body)(sp_Fiber *)) {
+  sp_Fiber *f = (sp_Fiber *)sp_gc_alloc(sizeof(sp_Fiber), NULL, sp_Fiber_scan);
+  f->uid = SP_ATOMIC_ADD_FETCH(&sp_fiber_uid_next, 1, __ATOMIC_RELAXED);
+  f->stackless = 1;
+  f->state = 0; f->body = body;
+  f->yielded_value = sp_box_nil(); f->resumed_value = sp_box_nil();
+  f->pass_argc = -1;
+  f->owner = sp_thread_owner_id();
+  sp_fiber_install_gc_hook();
+  return f;
+}
+size_t sp_fiber_stackless_bytes(sp_Fiber *f) {
+  size_t n = sizeof(sp_Fiber);
+  if (f && f->sl_frames) n += sizeof(sp_rw_frames_obj) + ((sp_rw_frames_obj *)f->sl_frames)->len;
+  return n;
+}
+static sp_RbVal sp_sfiber_yield(sp_Fiber *f, sp_RbVal val) {
+  if (sp_rw == SP_RW_REWIND) {
+    /* the end of a rewind: every frame is back where it parked */
+    if (sp_rw_top != 0) { fprintf(stderr, "spinel: stackless fiber: %zu bytes of frames left at the park point\n", sp_rw_top); abort(); }
+    sp_rw = SP_RW_NORMAL;
+    sp_rw_frames = NULL;
+    f->sl_frames = NULL; f->sl_len = 0;
+    return f->resumed_value;
+  }
+  f->yielded_value = val;
+  sp_rw = SP_RW_UNWIND;
+  return sp_box_nil();
+}
+static sp_RbVal sp_sfiber_resume(sp_Fiber *f, sp_RbVal val) {
+  SP_GC_ROOT_RBVAL(val); SP_GC_ROOT(f);
+  if (f->state == 3) sp_raise_cls("FiberError", "attempt to resume a terminated fiber");
+  if (f->state == 1) sp_raise_cls("FiberError", "attempt to resume the current fiber");
+  f->resumed_value = val;
+  sp_Fiber *prev = sp_fiber_current;
+  int fresh = f->state == 0;
+  f->resumer = prev; f->state = 1;
+  sp_fiber_current = f;
+  int nroots = sp_gc_nroots;
+  jmp_buf base;
+  if (setjmp(base) == 0) {
+    sp_exc_arm(base);
+    if (!fresh) { sp_rw = SP_RW_REWIND; sp_rw_frames = ((sp_rw_frames_obj *)f->sl_frames)->data; sp_rw_top = f->sl_len; }
+    f->body(f);
+    sp_exc_disarm();
+  }
+  else {
+    /* an exception out of the body: the fiber is dead, the resumer sees it */
+    const char *cls = sp_exc_cur_cls(), *msg = sp_exc_cur_msg(); void *obj = sp_exc_cur_obj();
+    sp_exc_disarm();
+    sp_gc_nroots = nroots;
+    sp_rw = SP_RW_NORMAL; sp_rw_len = 0; sp_rw_frames = NULL;
+    sp_fiber_current = prev; f->resumer = NULL; f->state = 3; f->sl_frames = NULL; f->sl_len = 0;
+    sp_fiber_reraise(cls, msg, obj);
+  }
+  sp_fiber_current = prev; f->resumer = NULL;
+  if (sp_rw == SP_RW_UNWIND) {
+    /* parked: the records become the fiber's frames */
+    size_t len = sp_rw_len;
+    sp_rw_frames_obj *o = (sp_rw_frames_obj *)sp_gc_alloc(sizeof(sp_rw_frames_obj) + len, NULL, sp_rw_frames_scan);
+    o->len = len;
+    memcpy(o->data, sp_rw_buf, len);
+    f->sl_frames = o; f->sl_len = (unsigned)len;
+    sp_rw_len = 0;
+    sp_rw = SP_RW_NORMAL;
+    f->state = 2;
+    return f->yielded_value;
+  }
+  if (sp_rw == SP_RW_REWIND) { fprintf(stderr, "spinel: stackless fiber: the body returned without reaching its park point\n"); abort(); }
+  f->state = 3; f->sl_frames = NULL; f->sl_len = 0;
+  return f->yielded_value;
+}

@@ -16855,7 +16855,10 @@ static void emit_stmt_held(Compiler *c, int id, Buf *b, int indent);
 void emit_stmt(Compiler *c, int id, Buf *b, int indent) {
   ConvHold *sv_hold = g_conv.hold;
   g_conv.hold = NULL;
+  int sv_void = g_rw_void_site;
+  if (g_rw_on) { rw_label_stmt(c, id, b); g_rw_void_site = id; }
   emit_stmt_held(c, id, b, indent);
+  g_rw_void_site = sv_void;
   g_conv.hold = sv_hold;
 }
 /* FrozenError where class or module ci, or its singleton class (sg), is frozen, ahead of a change to its methods */
@@ -16997,6 +17000,7 @@ void emit_stmt_tail(Compiler *c, int id, Buf *b, int indent) {
 #ifdef SP_EMIT_TRACE
   emit_trace_node(c, id, 'l');
 #endif
+  if (g_rw_on) rw_label_stmt(c, id, b);
   emit_line_directive(c, id, b);
   if (emit_const_recv_stmt_wrap(c, id, b, indent, 1)) return;
   emit_with_prelude(c, id, b, indent, emit_tail_with_receiver);
