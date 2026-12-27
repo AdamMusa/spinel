@@ -8209,7 +8209,7 @@ static void method_signature(Compiler *c, Scope *s, Buf *b, MethodSignature form
      (#7658). The C name sp_<name> is already one the runtime's headers may not
      declare, so only a runtime function defined without a declaration could
      clash, and only in this build. */
-  const char *stor = (g_debug || s->is_ext_entry) ? "" : "static ";
+  const char *stor = (g_debug || (s->is_ext_entry && !s->is_ffi_entry)) ? "" : "static ";
   /* An instance method of a never-instantiated class has had its poly-dispatch
      arm dropped (compute_instantiated) and -- no instance ever existing -- has
      no direct call site either, so it is emitted but unreferenced. Mark it
@@ -8224,7 +8224,7 @@ static void method_signature(Compiler *c, Scope *s, Buf *b, MethodSignature form
      build: it is written once) */
   const char *ihint = cplan_fn_compared(c, (int)(s - c->scopes)) ? ""
                     : form == ROOT_CONTEXT_ENTRY ? "inline SP_ALWAYS_INLINE "
-                    : s->is_ext_entry ? ""   /* exported: no inline linkage */
+                    : s->is_ext_entry && !s->is_ffi_entry ? ""   /* exported: no inline linkage */
                     : method_noinline_sjlj(c, s) ? "SP_NOINLINE "
                     : method_inline_force(c, s) ? "inline SP_ALWAYS_INLINE "
                     : (!method_inline_trimmed(c, s) && method_inline_hint(c, s) ? "inline " : "");
@@ -33284,7 +33284,9 @@ static void emit_ffi_decls(Compiler *c, Buf *b) {
     /* Inline C fragments are deliberately emitted after Spinel's generated FFI
        declarations and storage, but before any generated function bodies. This
        lets a single Ruby source carry a small adapter while normal ffi_func
-       declarations retain their usual type checking and call lowering. */
+       declarations retain their usual type checking and call lowering. The
+       ffi_entry wrappers they may call are declared ahead of them. */
+    emit_ffi_entry_protos(cf, b);
     for (int si = 0; si < cf->n_ffi_sources; si++) {
       buf_printf(b, "\n/* ffi_source: %s */\n", cf->ffi_sources[si].mod);
       buf_puts(b, cf->ffi_sources[si].val);
@@ -35854,6 +35856,7 @@ char *codegen_program(const NodeTable *nt) {
   emit_program_dispatch(c, &body);
   tcg = cg_phase(tcg, "cg_dispatch");
   emit_program_entry(c, &body);
+  emit_ffi_entries(c);
   tcg = cg_phase(tcg, "cg_main");
 
   assemble_program(c, &b, &body, &header);

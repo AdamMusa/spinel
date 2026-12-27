@@ -686,6 +686,14 @@ dropped-file-ivar-set-test: $(SPINEL)
 
 test-run: dropped-file-ivar-set-test
 
+# An ffi_entry leaves the program's :str FFI arguments uncopied, where an
+# ffi_callback copies them. One of test-run's legs.
+.PHONY: ffi-entry-test
+ffi-entry-test: $(SPINEL)
+	@SPINEL="$(SPINEL)" sh tools/ffi_entry_test.sh
+
+test-run: ffi-entry-test
+
 # A boxed receiver's freeze marks only the classes it can hold: a
 # String-or-nil's leaves a class no ivar rank. One of test-run's legs.
 .PHONY: freeze-poly-bound-test

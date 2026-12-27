@@ -9939,6 +9939,35 @@ static void ffi_reg_callback(Compiler *c, const char *mname, int s, const int *a
   cb->package_only = package_only && cb->in_package;
 }
 
+/* ffi_entry :name, [arg_specs], ret_spec (see Compiler.ffi_entries) */
+static void ffi_reg_entry(Compiler *c, const char *mname, const int *args, int an) {
+  const NodeTable *nt = c->nt;
+  if (an < 3) return;
+  const char *ename = an_literal_name(nt, args[0]);
+  const char *ret_spec = an_literal_name(nt, args[2]);
+  if (!ename || !ret_spec || nt_kind(nt, args[1]) != NK_ArrayNode) return;
+  for (const char *p = ename; *p; p++)
+    if (!(isalnum((unsigned char)*p) || *p == '_')) {
+      fprintf(stderr, "spinel: ffi_entry :%s in %s: the name becomes a C function's, so it takes letters, digits and _ only\n", ename, mname);
+      exit(1);
+    }
+  for (int i = 0; i < c->n_ffi_entries; i++)
+    if (sp_streq(c->ffi_entries[i].mod, mname) && sp_streq(c->ffi_entries[i].name, ename)) return;
+  int en = 0;
+  char **arg_specs = ffi_dup_arg_specs(nt, args[1], 1, 0, &en);
+  int had = c->c_ffi_entries;
+  c->ffi_entries = ffi_grow(c->ffi_entries, c->n_ffi_entries, &c->c_ffi_entries, 8, sizeof(FfiCallback));
+  if (c->c_ffi_entries != had) c->ffi_entry_mi = sp_xrealloc(c->ffi_entry_mi, sizeof(int) * (size_t)c->c_ffi_entries);
+  c->ffi_entry_mi[c->n_ffi_entries] = -1;
+  FfiCallback *e = &c->ffi_entries[c->n_ffi_entries++];
+  memset(e, 0, sizeof *e);
+  e->mod = sp_xstrdup(mname);
+  e->name = sp_xstrdup(ename);
+  e->arg_specs = arg_specs;
+  e->nargs = en;
+  e->ret_spec = sp_xstrdup(ret_spec);
+}
+
 static void ffi_reg_struct(Compiler *c, const char *mname, int s, const int *args, int an) {
   const NodeTable *nt = c->nt;
   if (an < 2) return;
@@ -10067,6 +10096,7 @@ static void ffi_reg_module_stmt(Compiler *c, int id, const char *mname, const ch
   }
   if (!strncmp(dname, "ffi_read_", 9)) { ffi_reg_rw(c, mname, s, dname, args, an, 0); return; }
   if (sp_streq(dname, "ffi_callback") || sp_streq(dname, "callback")) { ffi_reg_callback(c, mname, s, args, an); return; }
+  if (sp_streq(dname, "ffi_entry")) { ffi_reg_entry(c, mname, args, an); return; }
   if (sp_streq(dname, "ffi_struct")) { ffi_reg_struct(c, mname, s, args, an); return; }
   if (!strncmp(dname, "ffi_write_", 10)) { ffi_reg_rw(c, mname, s, dname, args, an, 1); return; }
 }

@@ -27629,6 +27629,24 @@ static int bind_ffi_callbacks(Compiler *c, int id, int recv, const char *name) {
   return changed;
 }
 
+/* C calls an ffi_entry's method with the scalar types the entry declares. */
+static int bind_ffi_entries(Compiler *c) {
+  int changed = 0;
+  for (int ei = 0; ei < c->n_ffi_entries; ei++) {
+    int mi = c->ffi_entry_mi ? c->ffi_entry_mi[ei] : -1;
+    if (mi < 0) continue;
+    Scope *ts = &c->scopes[mi];
+    const FfiCallback *e = &c->ffi_entries[ei];
+    for (int k = 0; k < e->nargs && k < ts->nparams; k++) {
+      TyKind st = ffi_spec_to_ty(e->arg_specs[k]);
+      if (st != TY_INT && st != TY_FLOAT && st != TY_STRING && st != TY_BOOL) continue;
+      LocalVar *pl = ts->pnames[k] ? scope_local(ts, ts->pnames[k]) : NULL;
+      if (pl && !pl->rbs_seeded) changed |= lv_widen(pl, st);
+    }
+  }
+  return changed;
+}
+
 /* raise Cls, message constructs Cls.new(message). A post parameter
    can take the message past a default. Lay out that call once. */
 static int bind_raise_message(Compiler *c, int mi, int arg, TyKind at) {
@@ -28108,6 +28126,7 @@ static int infer_param_types_ex(Compiler *c, int settle, const NodeTypes *before
   changed |= widen_stream_writer_params(c);
   changed |= struct_with_super_types_members(c);
   changed |= box_nil_method_params(c);
+  if (c->n_ffi_entries) changed |= bind_ffi_entries(c);
   int nids;
   const int *ids = ipt_sites(nt, &nids);
   MtabMark mt_pass = mtab_mark(c);

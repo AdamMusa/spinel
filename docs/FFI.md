@@ -501,6 +501,47 @@ prototype called directly: the per-argument `const` qualification of such a
 prototype (`qsort` takes `void *base`, `bsearch` a `const void *`) is not
 something the declaration can reproduce.
 
+### `ffi_entry :name, [arg_types], ret_type`
+
+Exports a module method to the program's own C: the method is called by C,
+not handed to it as a callback. Spinel keeps `M.name` (a `def self.name`)
+reachable and emits a wrapper with a fixed ABI and a stable name,
+
+```c
+ret_type sp_entry_M_name(arg_types...);
+```
+
+(a nested module's `::` spelled `_`), declared ahead of the `ffi_source`
+fragments so they can call it. The wrapper converts the arguments and the
+result as a callback's trampoline does: a `:str` argument reaches the method
+as a new String holding a copy of the bytes, NULL as nil.
+
+```ruby
+module Sched
+  ffi_source <<~'C'
+    /* a coroutine's start function, on a stack the scheduler mapped */
+    static void co_start(long id) { sp_entry_Sched_run(id); }
+  C
+  ffi_entry :run, [:long], :void
+
+  def self.run(id)
+    # ... the coroutine's Ruby body
+  end
+end
+```
+
+The use is a host that runs Ruby code from C it controls: a scheduler
+starting coroutines on stacks of its own, an event loop's trampoline. Unlike
+an `ffi_callback`, an entry does not make every FFI call in the program copy
+its String arguments. That copy exists because a callback may run Ruby inside
+a C call that holds the live buffer of a String argument, which the Ruby code
+could grow and free. The contract that makes the copy unnecessary:
+
+**C calls an entry only where no FFI call on the current C stack holds a
+borrowed String**: from a fresh stack, a coroutine trampoline, or C the
+program called with no String argument. A C function that is handed a String
+and calls back into Ruby before it returns needs an `ffi_callback`.
+
 ## Pointer semantics
 
 `:ptr` maps to C `void *`. Values of this type are **not GC-tracked**:

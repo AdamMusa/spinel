@@ -883,6 +883,10 @@ typedef struct {
   int is_ext_entry;    /* designated --ext-entry: emitted non-static, a DCE
                           root, declared in the emitted extension header (#M1
                           of docs/internals/ext-design.md) */
+  int is_ffi_entry;    /* named by an ffi_entry: C calls it through the
+                          wrapper sp_entry_<Mod>_<name>. is_ext_entry is set
+                          too, for the analysis (a root, entered unseen); the
+                          export paths skip it */
   int is_ext_method;   /* an instance method of an --ext-class class: a DCE
                           root, called by name through the method table the
                           library exports (ext_emit_method_tables) */
@@ -2005,6 +2009,15 @@ typedef struct {
   FfiCallback *ffi_callbacks;
   int n_ffi_callbacks, c_ffi_callbacks;
   int has_active_ffi_callback;  /* 1 if any user ffi_callback exists or a package callback is reachable */
+  /* FFI registry: ffi_entry declarations. `ffi_entry :name, [arg_specs],
+     ret_spec` in module M exports M.name to the program's own C as
+     `ret sp_entry_M_name(args)`, a wrapper with the conversions a callback
+     trampoline does. It does not set has_active_ffi_callback: C calls an
+     entry only where no FFI call on its C stack holds a borrowed String
+     (docs/FFI.md). ffi_entry_mi: the method's scope, or -1. */
+  FfiCallback *ffi_entries;
+  int n_ffi_entries, c_ffi_entries;
+  int *ffi_entry_mi;
 
   /* FFI registry: ffi_struct declarations (named C structs + field accessors) */
   FfiStruct *ffi_structs;

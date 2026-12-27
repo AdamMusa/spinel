@@ -17,13 +17,13 @@ static int ffi_declares_blocking(Compiler *c) {
   return 0;
 }
 
-static const char *emit_ffi_cb_trampoline(Compiler *c, int cbidx, int mi) {
-  FfiCallback *k = &c->ffi_callbacks[cbidx];
+/* The function: `fname`, static or not (an ffi_entry's wrapper is called by
+   name from the program's own C). */
+static void emit_ffi_trampoline(Compiler *c, const FfiCallback *k, int mi, const char *fname, int is_static) {
   Scope *ts = &c->scopes[mi];
-  const char *tid = uid_new();
   Buf *pb = &g_pbuf.procs;
   int bracket = ffi_declares_blocking(c);
-  buf_printf(pb, "static %s __sp_ffi_cb_%s(", ffi_c_type(k->ret_spec), tid);
+  buf_printf(pb, "%s%s %s(", is_static ? "static " : "", ffi_c_type(k->ret_spec), fname);
   for (int i = 0; i < k->nargs; i++) {
     if (i) buf_puts(pb, ", ");
     buf_printf(pb, "%s _a%d", ffi_cb_arg_ctype(k->arg_specs[i]), i);
@@ -124,7 +124,56 @@ static const char *emit_ffi_cb_trampoline(Compiler *c, int cbidx, int mi) {
     free(val.p);
   }
   free(call.p);
+}
+
+static const char *emit_ffi_cb_trampoline(Compiler *c, int cbidx, int mi) {
+  const char *tid = uid_new();
+  char fname[96];
+  snprintf(fname, sizeof fname, "__sp_ffi_cb_%s", tid);
+  emit_ffi_trampoline(c, &c->ffi_callbacks[cbidx], mi, fname, 1);
   return tid;
+}
+
+/* An ffi_entry's C name: sp_entry_<Mod>_<name>, a nested module's `::` as `_`. */
+void ffi_entry_cname(const Compiler *c, int ei, Buf *out) {
+  buf_puts(out, "sp_entry_");
+  /* the module's full path (a declaration carries only its last name) */
+  int mi = c->ffi_entry_mi ? c->ffi_entry_mi[ei] : -1;
+  int ci = mi >= 0 ? c->scopes[mi].class_id : -1;
+  const char *mod = ci >= 0 ? class_ruby_name((Compiler *)c, ci) : c->ffi_entries[ei].mod;
+  for (const char *p = mod; *p; p++) {
+    if (p[0] == ':' && p[1] == ':') { buf_puts(out, "_"); p++; continue; }
+    buf_printf(out, "%c", *p);
+  }
+  buf_printf(out, "_%s", c->ffi_entries[ei].name);
+}
+
+/* The prototypes of the ffi_entry wrappers, ahead of the ffi_source fragments
+   that call them. */
+void emit_ffi_entry_protos(const Compiler *c, Buf *b) {
+  for (int ei = 0; ei < c->n_ffi_entries; ei++) {
+    if (!c->ffi_entry_mi || c->ffi_entry_mi[ei] < 0) continue;
+    const FfiCallback *e = &c->ffi_entries[ei];
+    Buf nm = {0};
+    ffi_entry_cname(c, ei, &nm);
+    buf_printf(b, "%s %s(", ffi_c_type(e->ret_spec), nm.p);
+    for (int i = 0; i < e->nargs; i++) buf_printf(b, "%s%s", i ? ", " : "", ffi_cb_arg_ctype(e->arg_specs[i]));
+    if (e->nargs == 0) buf_puts(b, "void");
+    buf_puts(b, ");\n");
+    free(nm.p);
+  }
+}
+
+/* The ffi_entry wrappers (see Compiler.ffi_entries), into g_pbuf.procs. */
+void emit_ffi_entries(Compiler *c) {
+  for (int ei = 0; ei < c->n_ffi_entries; ei++) {
+    int mi = c->ffi_entry_mi ? c->ffi_entry_mi[ei] : -1;
+    if (mi < 0) continue;
+    Buf nm = {0};
+    ffi_entry_cname(c, ei, &nm);
+    emit_ffi_trampoline(c, &c->ffi_entries[ei], mi, nm.p, 0);
+    free(nm.p);
+  }
 }
 
 /* Emit a callback-typed ffi argument. It must be a statically resolvable

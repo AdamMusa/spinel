@@ -2553,6 +2553,19 @@ static void cr_mark_conv(CrReachCtx *R, const char *nm) {
    the start (ext-design.md, Layer 1). */
 static void cr_mark_ext_exports(Compiler *c) {
   ext_entries_each(mark_ext_entry, c);
+  /* an ffi_entry's method: C calls it through its wrapper */
+  for (int ei = 0; ei < c->n_ffi_entries; ei++) {
+    const FfiCallback *e = &c->ffi_entries[ei];
+    int ci2 = comp_class_for_ext_entry(c, e->mod);
+    int mi2 = ci2 >= 0 ? comp_cmethod_in_chain(c, ci2, e->name, NULL) : -1;
+    if (mi2 < 0) {
+      fprintf(stderr, "spinel: ffi_entry :%s in %s does not name a `def self.%s` of the module\n", e->name, e->mod, e->name);
+      exit(1);
+    }
+    c->ffi_entry_mi[ei] = mi2;
+    c->scopes[mi2].is_ext_entry = 1;
+    c->scopes[mi2].is_ffi_entry = 1;
+  }
   if (g_ext_classes && *g_ext_classes) {
     if (!sp_streq(g_ext_classes, "all")) {
       char *list = sp_xstrdup(g_ext_classes);
@@ -2581,6 +2594,7 @@ static void cr_mark_ext_exports(Compiler *c) {
   for (int s = 1; s < c->nscopes; s++) {
     Scope *es = &c->scopes[s];
     if (!es->is_ext_entry && !es->is_ext_method) continue;
+    if (es->is_ffi_entry) continue;   /* (its wrapper converts each argument to the parameter's own type) */
     for (int i = 0; i < es->nparams; i++) {
       LocalVar *ep = es->pnames[i] ? scope_local(es, es->pnames[i]) : NULL;
       if (ep) ep->ext_abi = 1;
