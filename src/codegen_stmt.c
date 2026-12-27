@@ -24782,6 +24782,7 @@ static int hc_joint_emit(Compiler *c, const int *stmts, int m, Buf *b, int inden
 }
 
 void emit_stmts(Compiler *c, int id, Buf *b, int indent) {
+  if (g_rw_on && id >= 0) rw_region_dispatch(c, id, b);
   /* (the statements of a class body with rescue clauses, as the body's: g_class_begin_list) */
   if (id >= 0 && id == g_class_begin_list) {
     g_class_begin_list = -1;
@@ -24997,6 +24998,7 @@ int emit_top_stmts(Compiler *c, int id, Buf *b, int indent, size_t *cuts) {
 
 void emit_stmts_tail(Compiler *c, int id, Buf *b, int indent) {
   if (id < 0) return;
+  if (g_rw_on) rw_region_dispatch(c, id, b);
   const NodeTable *nt = c->nt;
   NodeKind ty_k = nt_kind(nt, id);
   if (ty_k == NK_StatementsNode) {

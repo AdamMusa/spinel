@@ -1337,10 +1337,32 @@ static unsigned char *pl_xform_blk;  /* [nn] lifted block and lambda nodes whose
 static int *pl_site;                 /* [nn] call node -> its site number in its function (1..), 0 */
 static int *pl_label;                /* [nn] statement node -> the site number labelled before it, 0 */
 static int pl_nn, pl_ns;
+/* the rescue/ensure begins around a site, outermost first: a rewind enters each through its header, so its
+   handler is armed again (codegen: _sp_rg<begin> before it, a dispatch at the start of its body) */
+static int **pl_chain, *pl_nchain;
+static int *pl_region_of_body;        /* [nn] the protected body (statements) of a begin around a site -> the begin + 1 */
+static unsigned char *pl_is_region;   /* [nn] such a begin */
 
 int park_fiber_stackless(Compiler *c, int call) { (void)c; return pl_fiber_ok && call >= 0 && call < pl_nn && pl_fiber_ok[call]; }
 int park_scope_transformed(Compiler *c, int si) { (void)c; return pl_xform && si >= 0 && si < pl_ns && pl_xform[si]; }
 int park_block_transformed(Compiler *c, int node) { (void)c; return pl_xform_blk && node >= 0 && node < pl_nn && pl_xform_blk[node]; }
+int park_site_regions(Compiler *c, int site, const int **out) {
+  (void)c;
+  if (!pl_chain || site < 0 || site >= pl_nn || !pl_nchain[site]) { *out = NULL; return 0; }
+  *out = pl_chain[site]; return pl_nchain[site];
+}
+int park_is_region(Compiler *c, int node) { (void)c; return pl_is_region && node >= 0 && node < pl_nn && pl_is_region[node]; }
+int park_region_of_body(Compiler *c, int node) { (void)c; return pl_region_of_body && node >= 0 && node < pl_nn ? pl_region_of_body[node] - 1 : -1; }
+/* the sites inside begin b: each one's number and where its rewind goes from b's body: the next begin inward, or -1
+   for the site's own statement */
+int park_region_dispatch(Compiler *c, int b, int *ks, int *nexts, int cap) {
+  (void)c;
+  int n = 0;
+  for (int x = 0; x < pl_nn && n < cap; x++)
+    for (int i = 0; pl_chain && i < pl_nchain[x]; i++)
+      if (pl_chain[x][i] == b) { ks[n] = pl_site[x]; nexts[n] = i + 1 < pl_nchain[x] ? pl_chain[x][i + 1] : -1; n++; break; }
+  return n;
+}
 int park_site_index(Compiler *c, int node) { (void)c; return pl_site && node >= 0 && node < pl_nn ? pl_site[node] : 0; }
 int park_stmt_label(Compiler *c, int node) { (void)c; return pl_label && node >= 0 && node < pl_nn ? pl_label[node] : 0; }
 
@@ -1372,7 +1394,9 @@ static int pl_has_kind_except(PK *p, int n, int site, int anc_only, const int *a
 }
 /* The statement a rewind re-issues site n from, or -1 where the transform cannot (a site in an expression with other
    effects ahead of it, in a block, under a rescue or an ensure); root: the function's body node */
+static int pl_chain_tmp[32], pl_nchain_tmp;
 static int pl_site_stmt(PK *p, int n, int root) {
+  pl_nchain_tmp = 0;
   const NodeTable *nt = p->nt;
   if (nt_ref(nt, n, "block") >= 0) return -1;
   if (!pl_pure(nt, nt_ref(nt, n, "receiver"))) return -1;
@@ -1394,13 +1418,24 @@ static int pl_site_stmt(PK *p, int n, int root) {
   if (stmt < 0) return -1;
   if (pl_has_kind_except(p, region, n, 1, anc, nanc)) return -1;
   /* the statement's own nesting, up to the body: plain control flow only */
+  int rev[32], nrev = 0;
   for (int y = stmt, q = p->par[y]; q >= 0 && y != root; y = q, q = p->par[q]) {
     NodeKind qk = nt_kind(nt, q);
     if (q == root) break;
     if (qk == NK_StatementsNode || qk == NK_IfNode || qk == NK_UnlessNode || qk == NK_ElseNode || qk == NK_WhileNode || qk == NK_UntilNode) continue;
+    if (qk == NK_BeginNode && nt_ref(nt, q, "statements") == y) {
+      /* a site in the protected body of a begin, itself a statement (or the body) */
+      int bq = p->par[q];
+      int stmt_level = q == root || (bq >= 0 && (nt_kind(nt, bq) == NK_StatementsNode || nt_kind(nt, bq) == NK_DefNode));
+      if (!stmt_level || nrev >= 32) return -1;
+      if (nt_ref(nt, q, "rescue_clause") >= 0 || nt_ref(nt, q, "ensure_clause") >= 0) rev[nrev++] = q;
+      if (q == root) break;
+      continue;
+    }
     if (qk == NK_DefNode || (qk == NK_BlockNode && q == root)) break;
     return -1;
   }
+  for (int i = nrev - 1; i >= 0; i--) pl_chain_tmp[pl_nchain_tmp++] = rev[i];
   return stmt;
 }
 
@@ -1427,6 +1462,11 @@ void an_park_plan(Compiler *c) {
   for (int n = 0; n < nn; n++) own[n] = c->nscope[n] >= 0 ? pk_owner(&p, n) : -1;
   unsigned char *cand = sp_xcalloc((size_t)p.procs + 1, 1);
   int *site_of = sp_xcalloc((size_t)nn + 1, sizeof(int));   /* call node -> its statement + 1, while a root is judged */
+  if (pl_chain) { for (int i = 0; i < pl_nn; i++) free(pl_chain[i]); free(pl_chain); free(pl_nchain); }
+  pl_chain = sp_xcalloc((size_t)nn + 1, sizeof(int *)); pl_nchain = sp_xcalloc((size_t)nn + 1, sizeof(int));
+  free(pl_region_of_body); free(pl_is_region);
+  pl_region_of_body = sp_xcalloc((size_t)nn + 1, sizeof(int)); pl_is_region = sp_xcalloc((size_t)nn + 1, 1);
+  int **tchain = sp_xcalloc((size_t)nn + 1, sizeof(int *)); int *tn = sp_xcalloc((size_t)nn + 1, sizeof(int));
   const char *verbose = getenv("SPINEL_STACKLESS_VERBOSE");
   /* A stackless fiber has only the fields every fiber has (SP_FIBER_SLIM): a program that may transfer to, kill,
      raise into, or read the storage or backtrace of a fiber keeps every fiber's stack. */
@@ -1495,6 +1535,8 @@ void an_park_plan(Compiler *c) {
       if (st < 0) { why = "a site the transform cannot re-issue (inside an expression with other calls, a block, or a rescue)"; why_at = n; break; }
       if (site_of[st]) { why = "two sites in one statement"; why_at = n; break; }
       site_of[st] = n + 1;
+      free(tchain[n]); tn[n] = pl_nchain_tmp; tchain[n] = NULL;
+      if (pl_nchain_tmp) { tchain[n] = sp_xmalloc(sizeof(int) * (size_t)pl_nchain_tmp); memcpy(tchain[n], pl_chain_tmp, sizeof(int) * (size_t)pl_nchain_tmp); }
     }
     if (verbose) {
       char lab[512]; pk_label(&p, root, lab, sizeof lab);
@@ -1515,10 +1557,20 @@ void an_park_plan(Compiler *c) {
           pl_site[n] = k + 1;
         }
         pl_label[st] = pl_site[n];
+        if (tn[n] && !pl_nchain[n]) {
+          pl_chain[n] = tchain[n]; pl_nchain[n] = tn[n]; tchain[n] = NULL; tn[n] = 0;
+          for (int i = 0; i < pl_nchain[n]; i++) {
+            int bg = pl_chain[n][i], bs = nt_ref(p.nt, bg, "statements");
+            pl_is_region[bg] = 1;
+            if (bs >= 0) pl_region_of_body[bs] = bg + 1;
+          }
+        }
       }
     }
     memset(site_of, 0, sizeof(int) * ((size_t)nn + 1));
   }
+  for (int i = 0; i < nn; i++) free(tchain[i]);
+  free(tchain); free(tn);
   free(cut); free(mp); free(re); free(q); free(own); free(cand); free(site_of);
   free(roff); free(radj); free(reid); free(off); free(adj); free(eid);
   free(p.blk_of); free(p.blk_node); free(p.blk_call); free(p.blk_kind); free(p.names);

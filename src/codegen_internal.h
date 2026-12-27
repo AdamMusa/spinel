@@ -4327,6 +4327,7 @@ int scope_creates_returning_proc(Compiler *c, int si);
 /* --stackless-fibers: the transform of a function (codegen.c) */
 extern int g_rw_on, g_rw_void_site;
 void rw_label_stmt(Compiler *c, int id, Buf *b);
+void rw_region_dispatch(Compiler *c, int body, Buf *b);
 int rw_wrap_begin(Compiler *c, int id, Buf *b);
 void rw_wrap_end(int id, int k, Buf *b);
 int fiber_body_uses_self(Compiler *c, int id);

@@ -11216,6 +11216,7 @@ static void restore_function_handlers(EnsureCtx *saved) {
 int g_rw_on;
 int g_rw_void_site = -1;
 static unsigned char g_rw_wrapped[512], g_rw_labelled[512];
+static int g_rw_site_node[512];
 static int g_rw_max;
 static char **g_rw_var; static unsigned char *g_rw_kind; static int g_rw_nvar, g_rw_cvar;
 static size_t g_rw_cases_at;
@@ -11272,9 +11273,9 @@ static void rw_begin(Buf *b, const char *fname, const char *sig, size_t siglen, 
   buf_puts(b, " };\n    static const unsigned char _sp_kind[] = { 0");
   for (int i = 0; i < g_rw_nvar; i++) if (g_rw_kind[i]) buf_printf(b, ", %d", g_rw_kind[i]);
   buf_printf(b, " };\n    static const sp_rw_desc _sp_desc = { sizeof(struct _sp_rec), %d, _sp_off + 1, _sp_kind + 1, \"%s\" };\n", nk, fname);
-  buf_puts(b, "    int _sp_site = 0; (void)_sp_site;\n");
+  buf_puts(b, "    int _sp_site = 0; (void)_sp_site; int _sp_go = 0; (void)_sp_go; int _sp_exc_top0 = sp_exc_top; (void)_sp_exc_top0;\n");
   buf_puts(b, "    if (SP_UNLIKELY(sp_rw == SP_RW_REWIND)) {\n      struct _sp_rec *_sp_r = (struct _sp_rec *)sp_rw_pop(&_sp_desc);\n");
-  for (int i = 0; i < g_rw_nvar; i++) buf_printf(b, "      memcpy((void *)&%s, &_sp_r->v%d, sizeof %s);\n", g_rw_var[i], i, g_rw_var[i]);
+  for (int i = 0; i < g_rw_nvar; i++) buf_printf(b, "      memcpy((void *)&%s, (const void *)&_sp_r->v%d, sizeof %s);\n", g_rw_var[i], i, g_rw_var[i]);
   buf_puts(b, "      switch (_sp_r->site) {");
   g_rw_cases_at = b->len;
   buf_puts(b, " default: abort(); }\n    }\n");
@@ -11288,18 +11289,27 @@ static void rw_end(Compiler *c, Buf *b, const char *ret_stmt, int def_node) {
       exit(1);
     }
   Buf cases = {0};
-  for (int k = 1; k <= g_rw_max; k++) if (g_rw_labelled[k]) buf_printf(&cases, " case %d: goto _sp_rs%d;", k, k);
+  for (int k = 1; k <= g_rw_max; k++) {
+    if (!g_rw_labelled[k]) continue;
+    const int *ch = NULL;
+    int nch = park_site_regions(c, g_rw_site_node[k], &ch);
+    /* (a site under rescue or ensure begins: in through the outermost's header, which arms its handler again) */
+    if (nch) buf_printf(&cases, " case %d: _sp_go = %d; goto _sp_rg%d;", k, k, ch[0]);
+    else buf_printf(&cases, " case %d: goto _sp_rs%d;", k, k);
+  }
   if (cases.len) buf_insert_at(b, g_rw_cases_at, cases.p);
   free(cases.p);
   buf_printf(b, "    %s   /* (the normal end: _sp_spill is reached only by a goto) */\n", ret_stmt);
-  buf_puts(b, "  _sp_spill: {\n    struct _sp_rec *_sp_w = (struct _sp_rec *)sp_rw_push(&_sp_desc);\n    _sp_w->site = _sp_site;\n");
-  for (int i = 0; i < g_rw_nvar; i++) buf_printf(b, "    memcpy(&_sp_w->v%d, (const void *)&%s, sizeof %s);\n", i, g_rw_var[i], g_rw_var[i]);
+  buf_puts(b, "  _sp_spill: {\n    sp_exc_top = _sp_exc_top0;   /* (the handlers of the begins it leaves: they are armed again on the rewind) */\n"
+             "    struct _sp_rec *_sp_w = (struct _sp_rec *)sp_rw_push(&_sp_desc);\n    _sp_w->site = _sp_site;\n");
+  for (int i = 0; i < g_rw_nvar; i++) buf_printf(b, "    memcpy((void *)&_sp_w->v%d, (const void *)&%s, sizeof %s);\n", i, g_rw_var[i], g_rw_var[i]);
   buf_printf(b, "    %s\n  }\n", ret_stmt);
   (void)c; (void)def_node;
   g_rw_on = 0;
 }
 /* (codegen_stmt.c) a statement a site's call is re-issued from */
 void rw_label_stmt(Compiler *c, int id, Buf *b) {
+  if (park_is_region(c, id)) buf_printf(b, "  _sp_rg%d: ;\n", id);
   int k = park_stmt_label(c, id);
   if (!k || k >= (int)sizeof g_rw_labelled || g_rw_labelled[k]) return;
   g_rw_labelled[k] = 1;
@@ -11307,10 +11317,23 @@ void rw_label_stmt(Compiler *c, int id, Buf *b) {
   buf_printf(b, "  _sp_rs%d: ;\n", k);
 }
 /* (codegen_expr.c) a site's call: the test after it */
+/* (codegen_stmt.c) the start of a rescue/ensure begin's body: a rewind going inward goes on from here */
+void rw_region_dispatch(Compiler *c, int body, Buf *b) {
+  int bg = park_region_of_body(c, body);
+  if (bg < 0) return;
+  int ks[64], nx[64], n = park_region_dispatch(c, bg, ks, nx, 64);
+  if (!n) return;
+  buf_puts(b, "    if (SP_UNLIKELY(_sp_go)) switch (_sp_go) {");
+  for (int i = 0; i < n; i++)
+    if (nx[i] >= 0) buf_printf(b, " case %d: goto _sp_rg%d;", ks[i], nx[i]);
+    else buf_printf(b, " case %d: _sp_go = 0; goto _sp_rs%d;", ks[i], ks[i]);
+  buf_puts(b, " }\n");
+}
 int rw_wrap_begin(Compiler *c, int id, Buf *b) {
   int k = park_site_index(c, id);
   if (!k || k >= (int)sizeof g_rw_wrapped) return 0;
   g_rw_wrapped[k] = 1;
+  g_rw_site_node[k] = id;
   if (k > g_rw_max) g_rw_max = k;
   if (id == g_rw_void_site) buf_puts(b, "({ (void)(");
   else buf_printf(b, "({ __auto_type _sr%d = (", k);

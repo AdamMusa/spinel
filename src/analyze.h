@@ -163,6 +163,10 @@ int park_scope_transformed(Compiler *c, int si);
 int park_block_transformed(Compiler *c, int node);
 int park_site_index(Compiler *c, int node);
 int park_stmt_label(Compiler *c, int node);
+int park_site_regions(Compiler *c, int site, const int **out);
+int park_is_region(Compiler *c, int node);
+int park_region_of_body(Compiler *c, int node);
+int park_region_dispatch(Compiler *c, int b, int *ks, int *nexts, int cap);
 int an_expr_may_raise(Compiler *c, int id);
 int an_begin_elides_setjmp(const Compiler *c, int id);
 int an_begin_else_dead(Compiler *c, int id);   /* analyze_infer.c: the body ends in a raise, so the else never runs */
