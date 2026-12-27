@@ -34,6 +34,7 @@ int        sp_feature_required(const char *name); /* require was actually writte
 int        sp_features_required_count(void);
 /* Add a `-I <dir>` feature search root. */
 void sp_add_feature_root(const char *dir);
+int sp_feature_root_list(const char *const **out);
 
 /* Method visibility (see ClassInfo.vis_names). Default/absent is public. */
 enum { SP_VIS_PUBLIC = 0, SP_VIS_PRIVATE = 1, SP_VIS_PROTECTED = 2 };
@@ -676,6 +677,9 @@ typedef struct {
   /* nothing reads the method's value (an_unread_returns): compiled as a
      void C function whatever its body answers (method_is_void) */
   unsigned char ret_unread;
+  /* no code holds the method's value, though its C may answer it (a method
+     named as a core one, `take`): ret_unread's looser half */
+  unsigned char ret_unheld;
   enum { ENTRY_NONE, ENTRY_DISPATCH, ENTRY_TABLE, ENTRY_NAMED } entry;
   int version_n, main_n;
   unsigned char cand_bound; /* a call on a poly receiver bound its arguments
@@ -895,6 +899,8 @@ typedef struct {
   int ret_rbs_box_held; /* a box reached that container seed while the
                           fixpoint ran and the seed held: the settled types
                           decide (ret_seed_holds, an_settle_seed_boxes) */
+  unsigned char ret_rbs_void; /* declared `void`: the value is inferred, and
+                                 nobody is to use it (param_answered) */
   unsigned char ret_rbs_cont; /* a container return seed (RBS_CONT_HASH, a
                           Hash; RBS_CONT_ARRAY, an Array) gave way to the box
                           the body answers (ret_seed_holds): the slot stays
@@ -2075,6 +2081,9 @@ typedef struct {
   /* Kernel#Complex converts a lone program object through its #to_c (row 9
      of the bridge): the program calls Complex and defines a to_c */
   int uses_c_conv;
+  /* a warn of the program may be given a category that is no Symbol, and the program has a #to_sym (or a
+     method_missing): the bridge carries the #to_sym row (12, sp_warn_opt_cat_name) */
+  int uses_sym_conv;
   /* desugar_conv_method_missing made a method for a conversion: without one no class is asked for it */
   int has_conv_mm;
   /* the methods CRuby calls that the program does not name, as the last
@@ -2279,6 +2288,20 @@ typedef struct {
        analysis cannot bound (a boxed value it cannot trace, a computed
        send): every class a read of presence reached counts as listed */
     int list_any;
+    /* Object#inspect, through a `super` in an inspect of the program's with
+       no inspect of the program's above, or a version dispatcher's arm that
+       runs the builtin (sup_site, in class sup_own and method scope sup_sc);
+       the inspects of the program's an inspect of class reach_cls runs
+       (reach_sc; reach_tab where the record named no version, so a version
+       dispatcher may run first); and the inspects one hands a call on to
+       (edge_from to edge_to: a super into one above, or a dispatcher's arm,
+       edge_pin). A super shows the ivars only of an object whose inspect
+       runs its method (an_presence_supers). */
+    int *sup_site, *sup_own, *sup_sc, nsup, csup;
+    int *reach_cls, *reach_sc, nreach, creach;
+    unsigned char *reach_tab;
+    int *edge_from, *edge_to, nedge, cedge;
+    unsigned char *edge_pin;
     unsigned ivs_gen;
     struct KnIdx *kn_writes, *kn_callwrites;
   } pres;
@@ -3545,6 +3568,9 @@ void       comp_cmethod_extend_vis_set(ClassInfo *ci, const char *name, int kind
 int        comp_cmethod_vis_declared(Compiler *c, int class_id, const char *name, int *at);
 /* Visibility of `name` declared directly on this class (SP_VIS_PUBLIC if none). */
 int        comp_method_vis(ClassInfo *ci, const char *name);
+/* The visibility of the instance method module_function leaves in module mod: private, or what a word after it gives
+   (`module_function :f; public :f`) */
+int comp_modfn_inst_vis(ClassInfo *mod, const char *name);
 /* Visibility of `name` as resolved up class_id's ancestor chain: the first
    class with an explicit entry wins (a subclass may re-`public` an inherited
    private method), defaulting to SP_VIS_PUBLIC when none records it. */

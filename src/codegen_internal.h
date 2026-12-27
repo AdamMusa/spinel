@@ -1008,7 +1008,6 @@ CgRestart restart_target(int label);
 int redo_label_push(int owner);
 void emit_redo_transfer(Buf *b);
 int block_of_body(Compiler *c, int body);
-int block_param_rebind_len(const NodeTable *nt, int body);
 
 /* When set inside a loop-as-expression, BreakNode assigns its value here. */
 /* Valued-break-from-block state (see codegen_util.c). */
@@ -1043,6 +1042,9 @@ int cm_fold_marks_call(int id);   /* (SPINEL_CM_FOLD_CHECK) a call the check mar
 enum { CM_SELF_LIST = 2 };   /* (cmethod_takes_self_cls: for a bare list or query of the instance methods alone) */
 /* self, boxed, in method scope s of class s->class_id: a builtin's reopening holds it as the builtin's own value */
 void emit_reopen_self_boxed(Compiler *c, Scope *s, Buf *b);
+int self_is_vptr(Compiler *c, int cid, const char *selfptr);
+int emit_arm_self_boxed(Compiler *c, int cid, int defcls, const char *selfptr, int vptr, Buf *b);
+void emit_class_self_boxed(Compiler *c, int cls, int mi, const char *self, Buf *b);
 /* A receiver value already known at the call site, independent of the static owner. */
 const char *emit_cmethod_class_value_arg(Compiler *c, int mi, const char *value, Buf *b);
 const char *emit_cmethod_self_cls_arg(Compiler *c, int mi, int recv_cls, const char *recv_val, Buf *b);
@@ -1175,7 +1177,7 @@ void emit_walk_ensure_open(Compiler *c, int eid, Buf *b, int indent);
 EnsureCtx emit_walk_ensure_cleanup(int eid, Buf *b, int indent);
 void emit_walk_ensure_finish(Compiler *c, const EnsureCtx *completed, Buf *b, int indent);
 typedef struct { int eid; CgLoopState loop; } PolyWalkRegion;
-PolyWalkRegion emit_poly_walk_open(Compiler *c, Buf *b, int indent);
+PolyWalkRegion emit_poly_walk_open(Compiler *c, int recv, Buf *b, int indent);
 void emit_poly_walk_close(Compiler *c, const PolyWalkRegion *r, int walk, Buf *b, int indent);
 void emit_ensure_exit(Compiler *c, const EnsureCtx *completed, Buf *b, int indent);
 void emit_loop_unwind(Buf *b);
@@ -1287,11 +1289,13 @@ typedef struct {
   int re_init_needed, exc_reinit_hook; /* exc_reinit_hook: builtin exc reopened with initialize (sp_user_exc_reinit) */
   unsigned char *pruned_consts, *pruned_const_nodes;
   int pruned_consts_n, pruned_const_nodes_n, pruned_const_any;
+  unsigned char *cycle_sizes;   /* by class, how the size hook answers its objects' (cycle_size_arm), where has_cycle_size */
 } CgProgFlags;
 extern CgProgFlags g_cgp;
 static inline void cg_prog_flags_reset(void) {
   free(g_cgp.pruned_consts);
   free(g_cgp.pruned_const_nodes);
+  free(g_cgp.cycle_sizes);
   memset(&g_cgp, 0, sizeof g_cgp);
   g_cgp.tu_poly_values = 1;
 }
@@ -3040,6 +3044,14 @@ int poly_splat_keyed(const char *name);
 int an_yield_site_builtin_answer(Compiler *c, int id, TyKind kind, TyKind *out);
 int an_bop_facts(Compiler *c, const struct BuiltinOp *op, int id);
 const struct BuiltinOp *an_bop_row_for_kind(Compiler *c, int id, TyKind rt);
+#ifndef POLY_ROW_KINDS
+#define POLY_ROW_KINDS
+/* A builtin kind a boxed value answers its own rows for: the class CRuby counts its arguments by, and the run-time
+   test of the box (the temp, up to three times) */
+typedef struct { TyKind kind; const char *cls, *test; } PolyRowKind;
+extern const PolyRowKind poly_row_kinds[];   /* ended by a NULL cls */
+int poly_kind_answers(Compiler *c, const PolyRowKind *p, const char *name);
+#endif
 const struct BuiltinOp *poly_kind_row(Compiler *c, TyKind k, const char *name, int argc, int has_block);   /* analyze_infer.c */
 TyKind reduce_empty_seed_kind(Compiler *c, int id);   /* analyze_infer_recv.c: an empty `[]` reduce seed's Array kind */
 int an_user_defines_method(Compiler *c, const char *name);
@@ -3370,6 +3382,7 @@ int view_depth(void);
 int view_depth_beside(const Compiler *c, int id);
 /* node `id`'s type with no view open, asked without recording it (codegen_util.c) */
 TyKind cg_natural_type(Compiler *c, int id);
+TyKind cg_arm_type(Compiler *c, int id);
 ViewMark view_mark(void);
 /* The arm context a poly dispatch's builtin arm re-enters the call under,
    pushed and popped like a view (view_push_arm / view_pop) and put back by
@@ -3834,6 +3847,9 @@ int str_each_recv_shares(Compiler *c, int recv);
 int str_each_enum_keeps(Compiler *c, int id);   /* a String iterator's Enumerator holds the handle */
 int str_enum_h_made(Compiler *c);                   /* ...does the program make one anywhere */
 int emit_unresolved_call(Compiler *c, int id, Buf *b);
+int class_size_hooked(Compiler *c, int k);   /* codegen.c */
+int program_range_sub_each(Compiler *c);   /* has the program a subclass of Range with an #each of its own? */
+void emit_range_sub_walk(Compiler *c, int site, int tv, Buf *b);
 void refuse_top_def_on_other_self(Compiler *c, int id, const char *name);
 /* The raise of a receiverless call on an object self that an undef stops:
    CRuby's NameError for a bare name, NoMethodError otherwise, naming self
@@ -4335,7 +4351,8 @@ const char *oint_unbox(TyKind t);   /* "sp_unbox_oint" / "sp_unbox_ofloat" */
 int oint_kind(TyKind t);
 /* a local's / parameter's slot is an sp_oint / sp_ofloat */
 int slot_is_oint(const LocalVar *lv);
-/* Bind a yielded Integer temp in the block parameter's storage. */
+/* Bind a yielded Integer temp or C expression in the block parameter's storage. */
+void emit_int_block_local_expr(Buf *b, const LocalVar *slot, const char *local, const char *expr);
 void emit_int_block_local(Buf *b, const LocalVar *slot, const char *local, int temp);
 /* one zip (or product) block param from an element read `src` of type src_ty */
 void emit_zip_block_param(Compiler *c, TyKind slot, TyKind src_ty, const char *src, Buf *b);

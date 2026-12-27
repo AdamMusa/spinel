@@ -1064,6 +1064,15 @@ static const char *method_wrapper_ident(Compiler *c, int mn, int mi, int unbound
     if (home >= 0 && name && (size_t)snprintf(buf, n, "@attr%d.%d#%s", home, m->is_cmethod, name) < n) return buf;
     return NULL;
   }
+  /* A reopened Integer method's unbound-capture wrapper (bam_reopen_poly):
+     each capture makes its own wrapper, so two captures of one def share the
+     owner and name identity, as the direct capture's function does. */
+  if (m && m->def_node >= 0 && nt_int(c->nt, m->def_node, "bam_reopen_poly", 0)) {
+    const char *bown = NULL;
+    bam_owner(c, mi, &bown);
+    if (sym && bown && (size_t)snprintf(buf, n, "%s#%s", bown, sym) < n) return buf;
+    return NULL;
+  }
   /* (Class#new on a class of the program, bam_class_new's wrapper: one method, whichever class's Method it is) */
   if (bam_ctor_class(c, mi) >= 0) { snprintf(buf, n, "Class#new"); return buf; }
   if (!sym || cplan_method_owner(c, mn, mi, unbound, &(int){0}, &bn) >= 0 || !bn) return NULL;
@@ -1673,7 +1682,8 @@ static void emit_method_desc_args(Compiler *c, int mn, int mi, int from, const c
     emit_def_fact(c, mi, source_line_fact, NULL, b);
     return;
   }
-  if (bam_poly_wrapper(c, mi) || method_source_pos(c, mi, &file, &line) <= 0) {
+  if ((bam_poly_wrapper(c, mi) && !(c->scopes[mi].def_node >= 0 && nt_int(c->nt, c->scopes[mi].def_node, "bam_reopen_poly", 0))) ||
+      method_source_pos(c, mi, &file, &line) <= 0) {
     buf_puts(b, ", NULL, (sp_int)0");
     return;
   }
@@ -3851,6 +3861,13 @@ static void emit_bm_hoist_args(Compiler *c, Scope *tm, int shift, int poly_abi,
         buf_printf(b, "sp_RbVal _t%d = %s(", bxtmp[k], pk == TY_FLOAT ? "sp_box_ofloat" : "sp_box_oint");
         emit_oint_expr(c, argv[k], pk, b); buf_puts(b, "); ");
         buf_printf(b, "sp_int _t%d = _t%d.v.i", atmp[k], bxtmp[k]);
+      } else if (bm_want_boxed && k < 16 && pk == TY_UNKNOWN &&
+                 (nt_kind(c->nt, argv[k]) == NK_ArrayNode || nt_kind(c->nt, argv[k]) == NK_HashNode)) {
+        /* (an empty `[]` or `{}` nothing types: the Method takes it boxed) */
+        bxtmp[k] = ++g_tmp; bxo[k] = 1; *any_bxo_out = 1;
+        buf_printf(b, "sp_RbVal _t%d = ", bxtmp[k]); emit_boxed(c, argv[k], b); buf_puts(b, "; ");
+        emit_named_root(c, TY_POLY, "_t", bxtmp[k], b);
+        buf_printf(b, " sp_int _t%d = _t%d.v.i", atmp[k], bxtmp[k]);
       } else if (bm_want_boxed && !ty_is_nil_void_or_unknown(pk)) {
         bxtmp[k] = ++g_tmp;
         emit_ctype(c, pk, b); buf_printf(b, " _t%d = ", bxtmp[k]); emit_expr(c, argv[k], b); buf_puts(b, "; ");
@@ -4654,9 +4671,11 @@ static void emit_capture_miss(Compiler *c, int id, CplanCaptureGuard g, const ch
     buf_puts(b, " _miss = 1; } _miss; }))");
   }
   free(g.missing);
-  buf_puts(b, ") sp_raise_cls(\"NameError\", sp_nomethod_class_msg(");
+  buf_printf(b, ") { if (_t%d.tag == SP_TAG_CLASS && _t%d.cls_id != SP_CLASS_BY_NAME) "
+                "sp_exc_stage_recv(sp_box_class(strcmp(sp_poly_class_name(_t%d), \"Class\") == 0 ? (sp_Class){sp_sclass_id(_t%d.cls_id)} : sp_poly_class_val(_t%d))); "
+                "sp_raise_cls(\"NameError\", sp_nomethod_class_msg(", tv, tv, tv, tv, tv);
   emit_str_literal(b, sym);
-  buf_printf(b, ", _t%d)); ", tv);
+  buf_printf(b, ", _t%d)); } ", tv);
 }
 
 static void emit_capture_guard(Compiler *c, int id, int mi, const char *sym, int tv, Buf *b) {
@@ -4689,7 +4708,7 @@ static void emit_capture_guard(Compiler *c, int id, int mi, const char *sym, int
   /* a public_method of a class value whose class method of the name is
      there but not public (private_class_method) is CRuby's NameError for
      its visibility */
-  if (g.class_value || g.root_vis > SP_VIS_PUBLIC) {
+  if (g.class_value || g.class_private || g.root_vis > SP_VIS_PUBLIC) {
     CplanPresList l;
     cplan_class_value_presence_mask(c, id, sym, 1, &l);
     buf_printf(b, "if (_t%d.tag == SP_TAG_CLASS && !(sp_poly_responds_builtin(_t%d, ", tv, tv);
@@ -5114,7 +5133,8 @@ static void emit_method_self_capture(Compiler *c, int id, const NodeTable *nt, i
     /* (the test of the name a boxed receiver takes: the wrapper took the receiver boxed when it was made, so a
        receiver a later pass narrowed to its class, an instance of an anonymous class a local holds, is tested
        too, as the wrapper's plan says it may lack the name) */
-    if (bsym && (repr_of(c, recv).kind == RK_BOXED || repr_as_ty(c, recv) == TY_EXCEPTION || ty_is_object(repr_as_ty(c, recv))))
+    if (bsym && (repr_of(c, recv).kind == RK_BOXED || repr_as_ty(c, recv) == TY_EXCEPTION ||
+                 ty_is_object(repr_as_ty(c, recv)) || (repr_as_ty(c, recv) == TY_CLASS && nt_int(nt, id, "public_capture", 0))))
       emit_capture_guard(c, id, mi, bsym, st->tbr, b);
     emit_int_nil_capture_guard(c, id, mi, bsym, st->tbr, b);
     st->desc = hold_method_desc(c, id, mi, bsym, st->tbr, b);

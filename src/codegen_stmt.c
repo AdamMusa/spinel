@@ -1576,8 +1576,8 @@ else {
           emit_indent(b, indent);
           buf_printf(b, "sp_RbVal _t%d = %s; SP_GC_ROOT_RBVAL(_t%d);\n", tk, vb.p ? vb.p : "sp_box_nil()", tk);
           emit_indent(b, indent);
-          buf_printf(b, "sp_int _t%d = -1; int _t%d = sp_warn_opts(_t%d, %s_t%d->len > 0, &_t%d);\n", opt_lv, opt_go, tk,
-                     vnil ? "!sp_poly_nil_p(gv_VERBOSE) && " : "", msgs_held, opt_lv);
+          buf_printf(b, "sp_int _t%d = -1; int _t%d = sp_warn_opts(_t%d, _t%d->len > 0, %s, &_t%d);\n", opt_lv, opt_go, tk,
+                     msgs_held, vnil ? "&gv_VERBOSE" : "NULL", opt_lv);
           free(vb.p); free(pb.p);
           en = 0;
         }
@@ -6115,7 +6115,7 @@ static void emit_pm_keys_call(Compiler *c, int mi, int pat, const char *self, Bu
 /* Shared by case/in and the predicate form. Keep the arity error inside
    the same receiver and qualifier guards as the actual call. On error
    produce an unreachable Hash pointer for the pattern's result slot. */
-static int emit_pm_typed_keys_call(Compiler *c, int pat, int mi, int dc, int t, int by_value, Buf *b) {
+static int emit_pm_typed_keys_call(Compiler *c, int pat, int mi, int dc, int t, TyKind pt, Buf *b) {
   char msg[512];
   if (pm_keys_arity_error(c, mi, msg, sizeof msg)) {
     buf_puts(b, "({ ");
@@ -6124,8 +6124,11 @@ static int emit_pm_typed_keys_call(Compiler *c, int pat, int mi, int dc, int t, 
     return 0;
   }
   Buf self = {0};
-  if (!by_value) buf_printf(&self, "(sp_%s *)", c->classes[dc].c_name);
-  buf_printf(&self, "_t%d", t);
+  char tv[24];
+  snprintf(tv, sizeof tv, "_t%d", t);
+  if (emit_arm_self_boxed(c, ty_object_class(pt), dc, tv, 0, &self)) {}
+  else if (comp_ty_value_obj(c, pt)) buf_puts(&self, tv);
+  else buf_printf(&self, "(sp_%s *)%s", c->classes[dc].c_name, tv);
   emit_pm_keys_call(c, mi, pat, self.p, b);
   free(self.p);
   return 1;
@@ -6830,7 +6833,7 @@ static int emit_pm_cond_value(Compiler *c, PmCx *px, int pat, int t, TyKind pt, 
       int dm = comp_deconstruct_keys_method(c, pat, ty_object_class(pt), &ddef);
       if (dm >= 0 && ddef >= 0 && c->scopes[dm].ret != TY_UNKNOWN) {
         Buf call = {0};
-        int ok = emit_pm_typed_keys_call(c, pat, dm, ddef, t, comp_ty_value_obj(c, pt), &call);
+        int ok = emit_pm_typed_keys_call(c, pat, dm, ddef, t, pt, &call);
         TyKind drt = ok ? c->scopes[dm].ret : TY_SYM_POLY_HASH;
         int dt = ++g_tmp;
         Buf *ds = g_pm_hash_sink ? g_pm_hash_sink : g_pre;
@@ -8142,7 +8145,7 @@ static void emit_pm_deconstruct_subject(Compiler *c, PmCx *px, int pat, NodeKind
     int dm = comp_deconstruct_keys_method(c, pat, ty_object_class(pt), &ddef);
     if (dm >= 0) {
       Buf dkc = {0};
-      int ok = emit_pm_typed_keys_call(c, pat, dm, ddef, t, isv, &dkc);
+      int ok = emit_pm_typed_keys_call(c, pat, dm, ddef, t, pt, &dkc);
       TyKind rrt = ok ? (TyKind)c->scopes[dm].ret : TY_SYM_POLY_HASH;
       int boxed = ok && repr_of_ret(c, &c->scopes[dm]).as_ty == TY_POLY;
       TyKind drt = boxed ? TY_POLY : ty_is_hash(rrt) ? rrt : TY_SYM_POLY_HASH;
@@ -9098,7 +9101,12 @@ static int emit_when_user_eq(Compiler *c, int cond, int t, TyKind pt, TyKind ety
   if (via_eq) buf_printf(b, "(_t%d.tag == SP_TAG_OBJ && _t%d.v.p == (void *)_t%d) || ", ts, ts, ta);
   /* (the answer is tested as `if` tests it: an object or nil, `x.size > 2 ? x : nil`, when it is not nil) */
   Buf call; memset(&call, 0, sizeof call);
-  buf_printf(&call, "%s(_t%d, ", mc_method(c, ws), ta);
+  char aref[24];
+  snprintf(aref, sizeof aref, "_t%d", ta);
+  Buf aself = {0};
+  int abx = emit_arm_self_boxed(c, ty_object_class(repr_of(c, cond).as_ty), wdef, aref, 0, &aself);
+  buf_printf(&call, "%s(%s, ", mc_method(c, ws), abx ? aself.p : aref);
+  free(aself.p);
   emit_case_subject_arg(c, cond, ws, pt, sref, bref, oint_subj ? oref : NULL, &call);
   emit_eqq_call_tail(c, weq, &call);
   emit_eqq_answer_cond(c, ws, call.p, b);
@@ -20013,8 +20021,21 @@ static int emit_multi_write_scalar(Compiler *c, int id, Buf *b, int indent, cons
     masgn_emit_poly_rhs(&M, st);
     return 1;
   }
-  int uv = nt_ref(nt, id, "value");
-  if (uv >= 0 && nt_kind(nt, uv) == NK_CallNode && repr_of(c, uv).as_ty == TY_UNKNOWN) unsupported(c, uv, "call");
+  /* a value that is a call nothing answers, whose type stayed unknown: its
+     NoMethodError where it runs, before any target is stored; one the call
+     layer has no raise for is refused by its own name, as a plain call of
+     it, not as the assignment it feeds */
+  { int uv = nt_ref(nt, id, "value");
+    if (uv >= 0 && nt_kind(nt, uv) == NK_CallNode && repr_of(c, uv).as_ty == TY_UNKNOWN) {
+      /* (only a call the tables prove no method answers, arg_static_nomethod: another of no type is a gap) */
+      Buf vb = {0};
+      if (arg_static_nomethod(c, uv)) emit_expr(c, uv, &vb);
+      if (!vb.p || !strstr(vb.p, "sp_raise_nomethod(")) unsupported(c, uv, "call");
+      emit_indent(b, indent);
+      buf_printf(b, "(void)(%s);\n", vb.p);
+      free(vb.p);
+      return 1;
+    } }
   unsupported(c, id, "multiple assignment");
   return 0;
 }
@@ -24871,23 +24892,6 @@ int block_of_body(Compiler *c, int body) {
   return body >= 0 && body < c->blk_body_map_n ? c->blk_body_map[body] : -1;
 }
 
-/* How many statements open block body `body` by rebinding a parameter the
-   body assigns: desugar_reassigned_block_params turns `|x|` into `|P_<slot of x>|`
-   and prepends `x = P_<slot of x>`, marked `bp_rebind`. A destructured
-   parameter starts with a synthetic `destr_splice` assignment, and a block
-   whose parameters a builtin's values bind by a prologue (bs_prepend) with
-   its `bs_prologue` statements. They set up the iteration,
-   like the parameter binding itself, so a `redo` re-runs the body after
-   them: before them, it put the parameter back to the yielded value and lost
-   the body's write. */
-int block_param_rebind_len(const NodeTable *nt, int body) {
-  int n = 0; const int *st = body >= 0 ? nt_arr(nt, body, "body", &n) : NULL;
-  int k = 0;
-  while (k < n && (nt_int(nt, st[k], "bp_rebind", 0) || nt_int(nt, st[k], "destr_splice", 0) ||
-                   nt_int(nt, st[k], "bs_prologue", 0))) k++;
-  return k;
-}
-
 static int emit_body_stmt(Compiler *c, int st, Buf *b, int indent, int tail);
 /* The run hc_joint_run found, behind its joint guard: each index into a
    temp, in order (an index after the first through emit_int_index_late,
@@ -24999,7 +25003,7 @@ void emit_stmts(Compiler *c, int id, Buf *b, int indent) {
   if (ty_k == NK_StatementsNode) {
     int n = 0;
     const int *body = nt_arr(nt, id, "body", &n);
-    int head = redo_lbl ? block_param_rebind_len(nt, id) : 0;
+    int head = redo_lbl ? cplan_block_param_rebind_len(nt, id) : 0;
     for (int k = 0; k < n; k++) {
       if (redo_lbl && k == head) { emit_indent(b, indent); buf_printf(b, "_redo_%d: ;\n", redo_lbl); }
       g_cg.fn.stmt_cur = body[k]; g_cg.fn.stmt_prev = k ? body[k - 1] : -1;

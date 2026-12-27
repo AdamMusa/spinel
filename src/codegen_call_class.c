@@ -4513,7 +4513,7 @@ int emit_call_new_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const c
   static int g_poly_new_instance_pass = 0;
   if (!g_poly_new_instance_pass && !poly_new_only_for(id) && recv >= 0 && sp_streq(name, "new") &&
       repr_of(c, recv).kind == RK_BOXED && repr_of(c, id).kind == RK_BOXED) {
-    int inst_new = 0;
+    int inst_new = comp_name_reader_any(c, "new");   /* (a Struct's member or an attr_reader of that name too) */
     for (int k = 0; k < c->nclasses && !inst_new; k++) inst_new = call_target(c, -1, k, "new", CT_OWN, NULL) >= 0;
     /* (a receiver with effects, `[Foo.new, 1][0].new`, runs once, into a temp the three reads below read) */
     int hoist = inst_new && subtree_has_side_effect(c, recv), th = hoist ? ++g_tmp : 0, hv = g_argov.n;
@@ -6709,8 +6709,10 @@ static int proc_value_may_rebind_self(Compiler *c) {
    receiver in a `def self.` of a program class whose name a class below
    defines as a class method (each class the method runs for has a copy of
    its own, specialize_cmethod_for, so the class is the copy's), and in
-   self_cls the C of that class value; -1 for any other call. */
-static int cmethod_self_call_class(Compiler *c, int id, int recv, char *self_cls, size_t cap) {
+   self_cls the C of that class value; -1 for any other call. any: the name
+   may be one no class below defines, for a caller that asks what else may
+   answer it (cplan_const_cmethod_unanswered). */
+static int cmethod_self_call_class(Compiler *c, int id, int recv, int any, char *self_cls, size_t cap) {
   const NodeTable *nt = c->nt;
   if (recv >= 0 && (nt_kind(nt, recv) != NK_SelfNode || nt_int(nt, recv, "ie_rself", 0) || nt_int(nt, recv, "ie_self", 0) ||
                     ie_class_of(c, recv) != -1)) return -1;
@@ -6718,8 +6720,7 @@ static int cmethod_self_call_class(Compiler *c, int id, int recv, char *self_cls
   if (ie_class_of(c, id) != -1 || ie_class_eval_target(c, id) != -2) return -1;
   Scope *s = comp_scope_of(c, id);
   if (!s || !s->is_cmethod || s->def_node < 0 || s->class_id < 0 || s->class_id >= c->nclasses) return -1;
-  /* (only where a class below defines the name: a call no class's class side
-     answers is the provable NoMethodError the build reports) */
+  /* (only where a class below defines the name) */
   const char *name = nt_str(nt, id, "name");
   int below = 0;
   for (int d = 0; name && d < c->nclasses && !below; d++)
@@ -6728,7 +6729,11 @@ static int cmethod_self_call_class(Compiler *c, int id, int recv, char *self_cls
      which runs only when it is called: the method's own run does not reach
      it, and a computed send can run the method. Unless a proc value can
      run with another self, which may answer the name) */
-  if (!below && (!cm_in_proc_literal(nt, nt_ref(nt, s->def_node, "body"), id) || proc_value_may_rebind_self(c))) return -1;
+  if (!below) {
+    int in_proc = cm_in_proc_literal(nt, nt_ref(nt, s->def_node, "body"), id);
+    /* (a conditional def's arm the module has no method of, `m#__condN`, is a gap: desugar_conditional_defs) */
+    if (in_proc ? proc_value_may_rebind_self(c) : !any || !name || strstr(name, "#__cond")) return -1;
+  }
   if (cmethod_takes_self_cls(c, s)) snprintf(self_cls, cap, "%s", cmethod_cls_token(c, s));
   else snprintf(self_cls, cap, "((sp_Class){%d})", s->class_id);
   return s->class_id;
@@ -6739,7 +6744,7 @@ int emit_cmethod_self_nomethod(Compiler *c, int id, Buf *b) {
   int recv = nt_ref(nt, id, "receiver");
   const char *name = nt_str(nt, id, "name");
   char self_cls[64];
-  if (!name || cmethod_self_call_class(c, id, recv, self_cls, sizeof self_cls) < 0) return 0;
+  if (!name || cmethod_self_call_class(c, id, recv, 0, self_cls, sizeof self_cls) < 0) return 0;
   emit_cls_value_nomethod(c, id, recv, self_cls, name, b);
   return 1;
 }
@@ -6751,7 +6756,7 @@ int emit_call_const_cmethod_unanswered(Compiler *c, int id, Buf *b) {
   /* (and a call on a class method's self, or with no receiver there: the
      method's copy for a class whose class side lacks the name, which only a
      subclass defines, raises when it runs) */
-  int sk = name ? cmethod_self_call_class(c, id, recv, self_cls, sizeof self_cls) : -1;
+  int sk = name ? cmethod_self_call_class(c, id, recv, 1, self_cls, sizeof self_cls) : -1;
   if (sk < 0 && (recv < 0 || !name || !nt_is_const_ref_kind(nt_kind(nt, recv)))) return 0;
   int k = sk >= 0 ? sk : const_node_class_index(c, recv);
   int argc = 0; nt_call_args(nt, id, &argc);
@@ -6955,6 +6960,43 @@ static void emit_class_value_eqq(Compiler *c, int recv, int arg, int clt, Buf *b
   if (!(own && emit_class_value_eqq_switch(c, recv, -1, clv, sref, opt_arg ? oref : NULL, at, bx, pre, o, dflt, b)))
     buf_printf(b, "; %s; ", dflt);
   buf_puts(b, "})");
+}
+/* The arm of class k, the value in _t<tk>, whose class method `name` call id may not reach, being private or protected
+   (vis): CRuby's NoMethodError, with the receiver and the arguments (hoisted ahead of the switch) staged for it */
+static void emit_cls_value_vis_raise(Compiler *c, int id, int k, const char *name, int vis, int tk, int argc, const int *argv, Buf *b) {
+  int bad = nt_argv_has(c->nt, argv, argc, NT_ARG_BLOCK | NT_ARG_FORWARDING);
+  /* (gathered too past one argument: each box has to be rooted before the next is made) */
+  int gather = !bad && (argc > 1 || nt_argv_has(c->nt, argv, argc, NT_ARG_SPLAT | NT_ARG_KEYWORDS));
+  const char *cn = class_ruby_name(c, k) ? class_ruby_name(c, k) : c->classes[k].name;
+  /* (`o.public_method(:m).call`, made a public_send: the capture refuses it, by CRuby's NameError on the singleton
+     class; desugar_method_call_runtime_name) */
+  if (nt_int(c->nt, id, "public_method_call", 0) && nt_str(c->nt, id, "vis_enforce")) {
+    buf_printf(b, "sp_exc_stage_recv(sp_box_class((sp_Class){sp_sclass_id(%d)})); sp_exc_stage_name(", k);
+    emit_str_literal(b, name);
+    buf_printf(b, "); sp_raise_cls(\"NameError\", (&(\"\\xff\" \"method '%s' for class '#<Class:%s>' is %s\")[1])); break;",
+               name, cn ? cn : "?",
+               vis == SP_VIS_PRIVATE ? "private" : "protected");
+    return;
+  }
+  if (gather) {
+    int ta = ++g_tmp;
+    buf_puts(b, "{ ");
+    emit_gather_call_args(c, argv, argc, ta, b);
+    buf_printf(b, " sp_raise_cls(\"NoMethodError\", sp_stage_recv_args_msg((&(\"\\xff\" \"%s method '%s' called for %s %s\")[1]), sp_box_class(_t%d), _t%d->len, _t%d->data)); } break;",
+               vis == SP_VIS_PRIVATE ? "private" : "protected", name,
+               comp_class_is_module(c, &c->classes[k]) ? "module" : "class", cn ? cn : "?", tk, ta, ta);
+    return;
+  }
+  buf_printf(b, "sp_raise_cls(\"NoMethodError\", %s((&(\"\\xff\" \"%s method '%s' called for %s %s\")[1]), sp_box_class(_t%d)",
+             !bad ? "sp_stage_recv_args_msg" : "sp_stage_recv_msg",
+             vis == SP_VIS_PRIVATE ? "private" : "protected", name,
+             comp_class_is_module(c, &c->classes[k]) ? "module" : "class", cn ? cn : "?", tk);
+  if (!bad) {
+    buf_printf(b, ", %d, (sp_RbVal[]){", argc);
+    if (argc) emit_boxed(c, argv[0], b);
+    buf_puts(b, argc ? "}" : "sp_box_nil()}");
+  }
+  buf_puts(b, ")); break;");
 }
 
 static int class_cmp_op_code(const char *op) {
@@ -7407,6 +7449,11 @@ static int emit_cls_value_cmethod_switch(Compiler *c, int id, const NodeTable *n
     cls_update_uret(&uret9, &uret_set9, kr);
   }
   *ncand_out = ncand9;
+  /* (a public_method capture made a public_send: no arms name the method here, and a class's own public_send is not
+     what the capture reaches) */
+  if ((ncand9 || nwrong9) && nt_int(nt, id, "public_method_call", 0) && sp_streq(name, "public_send"))
+    unsupported_feature(c, id, "a public_method name only the run knows, called on a class value in a program where a class "
+                               "defines its own self.public_send");
   if (ncand9 == 0 && core_method_vis("Class", name, 1, NULL) == 1) nwrong9 = 0;
   if (ncand9 == 0 && nwrong9 == 0 && cplan_cls_value_unanswered(c, id, name)) {
     emit_cls_value_nomethod(c, id, recv, NULL, name, b);
@@ -7484,6 +7531,8 @@ static int emit_cls_value_cmethod_switch(Compiler *c, int id, const NodeTable *n
         snprintf(rraise9, sizeof rraise9, "(sp_exc_stage_recv(sp_box_class(_t%d)), sp_raise_cls(\"NameError\", sp_sprintf(\"uninitialized constant %%s::%s\", sp_class_to_s(_t%d))))", tk9, name + 13, tk9);
       free(wl9.p);
       int rdef9 = 0;
+      ClassValueVis vis9;
+      cplan_class_value_vis(c, id, name, &vis9);
       for (int ai9 = 0; ai9 < narm9; ai9++) {
         int k = arm_k9[ai9], kmi = arm_mi9[ai9];
         if (!c->scopes[kmi].reachable) continue;
@@ -7491,6 +7540,13 @@ static int emit_cls_value_cmethod_switch(Compiler *c, int id, const NodeTable *n
         int rarm9 = emit_reopen_arm_test(c, kmi, name, rcls9, rraise9, b);
         if (!rarm9) buf_printf(b, " case %d: ", k);
         rdef9 |= rarm9 == 1;
+        /* a private or protected class method the call may not reach from here raises, as the boxed value's arm
+           does; one whose visibility a run of the call may find open keeps its call (cplan_class_value_closed) */
+        int closed9 = rarm9 ? SP_VIS_PUBLIC : cplan_class_value_closed(c, id, k, name, kmi, &vis9);
+        if (closed9 != SP_VIS_PUBLIC) {
+          emit_cls_value_vis_raise(c, id, k, name, closed9, tk9, argc, argv, b);
+          continue;
+        }
         if (!cplan_cls_arm_takes(c, id, kmi, argc, splat9)) {
           char am[600];
           if (splat9) {
@@ -9281,6 +9337,17 @@ void emit_refl_method_defined(Compiler *c, Buf *b) {
     int nrows = 0;
     unsigned init_emitted = 0;
     md_chain_class(c, &mc, k);
+    /* (a module's own module functions, ahead of the names its includes bring) */
+    int nks = 0, *ks = comp_class_is_module(c, &c->classes[k]) ? comp_class_scopes(c, k, &nks) : NULL;
+    for (int i = 0; i < nks; i++) {
+      int mb = cplan_module_function_bits(c, k, ks[i]);
+      if (mb < 0 || md_name_find(&mc, c->scopes[ks[i]].name) < 0) continue;
+      buf_puts(&rows, "      if (!strcmp(name, \"");
+      emit_c_escaped(&rows, c->scopes[ks[i]].name);
+      buf_printf(&rows, "\")) return (%d & mask) != 0;\n", mb);
+      nrows++;
+    }
+    free(ks);
     for (int i = 0; i < nn; i++) {
       const char *qm = names[i];
       if (!md_chain_has(c, &mc, k, i)) continue;

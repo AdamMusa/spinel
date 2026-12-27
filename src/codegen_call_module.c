@@ -1324,6 +1324,11 @@ static int emit_dir_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
 }
 
 /* Time class constructors */
+/* Is a subsecond count one sp_timev_add_sub_unit converts: a Float, a Rational, a Bignum or a boxed value */
+static int time_num_exact(Compiler *c, int v) {
+  TyKind t = repr_as_ty(c, v);
+  return t == TY_FLOAT || t == TY_RATIONAL || t == TY_BIGINT || time_num_boxed(c, v);
+}
 static int emit_time_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int argc, const int *argv) {
   enum { TOP_MLOAD = MOD_OP_BASE, TOP_NOW_IN, TOP_AT, TOP_CIVIL };
   static const ModArm k_time_arms[] = {
@@ -1483,15 +1488,15 @@ static int emit_time_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
           emit_time_at_sec(c, argv[0], argc >= 3, b);
           buf_puts(b, ";");
           /* a second positional argument is microseconds */
-          if (argc >= 3 && time_num_boxed(c, argv[1])) {
+          if (argc >= 3 && time_num_exact(c, argv[1])) {
             buf_printf(b, " _t%d = sp_time_add_sub_unit(_t%d, ", ts, ts);
             emit_time_num_boxed(c, argv[1], b);
             buf_puts(b, ", 1000000LL);");
           }
           else if (argc >= 3) {
-            buf_printf(b, " _t%d = sp_time_add_nsec(_t%d, (int64_t)((", ts, ts);
+            buf_printf(b, " _t%d = sp_time_add_units(_t%d, (int64_t)(", ts, ts);
             emit_int_expr(c, argv[1], b);
-            buf_puts(b, ")) * 1000);");
+            buf_puts(b, "), 1000);");
           }
           emit_time_in_zone(c, ts, inv, b);
           return 1;
@@ -1516,18 +1521,17 @@ static int emit_time_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
             int ts = ++g_tmp;
             buf_printf(b, "({ SP_TIME_TMP(_t%d) = ", ts);
             emit_time_at_sec(c, argv[0], 1, b);
-            TyKind ut = repr_as_ty(c, argv[1]);
-            if (ut == TY_FLOAT || ut == TY_RATIONAL || time_num_boxed(c, argv[1])) {
-              /* a Float, Rational or boxed count of the unit, exactly (sp_timev_add_sub_unit) */
+            if (time_num_exact(c, argv[1])) {
+              /* a count of the unit that is no plain Integer, exactly (sp_timev_add_sub_unit) */
               buf_printf(b, "; _t%d = sp_time_add_sub_unit(_t%d, ", ts, ts);
               emit_time_num_boxed(c, argv[1], b);
               buf_printf(b, ", %ldLL); _t%d; })", 1000000000L / mult, ts);
               return 1;
             }
-            buf_printf(b, "; _t%d = sp_time_add_nsec(_t%d, (int64_t)(", ts, ts);
-            { buf_puts(b, "((int64_t)("); emit_int_expr(c, argv[1], b); buf_printf(b, ")) * %ld", mult); }
-            /* a whole unit or more carries into the seconds field (#3704) */
-            buf_printf(b, ")); _t%d; })", ts);
+            buf_printf(b, "; _t%d = sp_time_add_units(_t%d, (int64_t)(", ts, ts);
+            emit_int_expr(c, argv[1], b);
+            /* a whole second or more carries into the seconds field (#3704) */
+            buf_printf(b, "), %ld); _t%d; })", mult, ts);
             return 1;
           }
         }
@@ -1540,20 +1544,21 @@ static int emit_time_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
             !nt_argv_has_splat(nt, argv, argc)) {
           Repr ur = repr_of(c, argv[1]);
           int ts = ++g_tmp, tn = ++g_tmp, tm = ++g_tmp, tv = ++g_tmp;
-          int num_f = ur.as_ty == TY_FLOAT || ur.as_ty == TY_RATIONAL || ur.kind == RK_BOXED || ur.as_ty == TY_UNKNOWN;
+          int num_f = ur.as_ty == TY_FLOAT || ur.as_ty == TY_RATIONAL || ur.as_ty == TY_BIGINT || ur.kind == RK_BOXED || ur.as_ty == TY_UNKNOWN;
           /* (the unit is checked ahead of the seconds, which are converted last) */
           buf_printf(b, "({ sp_RbVal _t%d = ", tv); emit_boxed(c, argv[0], b);
           buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d)", tv);
-          buf_printf(b, "; %s _t%d = ", num_f ? "sp_float" : "int64_t", tn);
-          if (ur.as_ty == TY_FLOAT && ur.kind != RK_BOXED) emit_expr(c, argv[1], b);
-          else if (ur.as_ty == TY_RATIONAL && ur.kind != RK_BOXED) { buf_puts(b, "sp_rational_to_f("); emit_expr(c, argv[1], b); buf_puts(b, ")"); }
-          else if (num_f) { buf_puts(b, "sp_poly_to_f("); emit_boxed(c, argv[1], b); buf_puts(b, ")"); }
+          buf_printf(b, "; %s _t%d = ", num_f ? "sp_RbVal" : "int64_t", tn);
+          if (num_f) { emit_boxed(c, argv[1], b); buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d)", tn); }
           else { buf_puts(b, "(int64_t)("); emit_int_expr(c, argv[1], b); buf_puts(b, ")"); }
           buf_printf(b, "; int64_t _t%d = sp_time_unit_nsec(", tm);
           emit_boxed(c, argv[2], b);
           buf_printf(b, c->uses_time_conv ? "); SP_TIME_TMP(_t%d) = sp_time_at_num(sp_time_num_v(_t%d))" : "); SP_TIME_TMP(_t%d) = sp_time_at_num(_t%d)", ts, tv);
-          buf_printf(b, "; _t%d = sp_time_add_nsec(_t%d, (int64_t)(_t%d * %s_t%d)); _t%d; })",
-                     ts, ts, tn, num_f ? "(sp_float)" : "", tm, ts);
+          if (num_f)   /* (a count of the unit that is no plain Integer, exactly: sp_timev_add_sub_unit) */
+            buf_printf(b, "; _t%d = sp_time_add_sub_unit(_t%d, %s(_t%d), 1000000000LL / _t%d); _t%d; })",
+                       ts, ts, c->uses_time_conv ? "sp_time_num_v" : "", tn, tm, ts);
+          else
+            buf_printf(b, "; _t%d = sp_time_add_units(_t%d, _t%d, _t%d); _t%d; })", ts, ts, tn, tm, ts);
           return 1;
         }
         /* Time.at(sec, usec): the second positional argument is microseconds
@@ -1562,17 +1567,16 @@ static int emit_time_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
           int ts = ++g_tmp;
           buf_printf(b, "({ SP_TIME_TMP(_t%d) = ", ts);
           emit_time_at_sec(c, argv[0], 1, b);
-          TyKind ut = repr_as_ty(c, argv[1]);
-          if (ut == TY_FLOAT || ut == TY_RATIONAL || time_num_boxed(c, argv[1])) {
+          if (time_num_exact(c, argv[1])) {
             buf_printf(b, "; _t%d = sp_time_add_sub_unit(_t%d, ", ts, ts);
             emit_time_num_boxed(c, argv[1], b);
             buf_printf(b, ", 1000000LL); _t%d; })", ts);
             return 1;
           }
-          buf_printf(b, "; _t%d = sp_time_add_nsec(_t%d, (int64_t)(", ts, ts);
-          { buf_puts(b, "((int64_t)("); emit_int_expr(c, argv[1], b); buf_puts(b, ")) * 1000"); }
+          buf_printf(b, "; _t%d = sp_time_add_units(_t%d, (int64_t)(", ts, ts);
+          emit_int_expr(c, argv[1], b);
           /* a whole second or more carries into the seconds field (#3704) */
-          buf_printf(b, ")); _t%d; })", ts);
+          buf_printf(b, "), 1000); _t%d; })", ts);
           return 1;
         }
         break;

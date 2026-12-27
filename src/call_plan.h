@@ -146,6 +146,7 @@ typedef enum {
   BSUP_STRUCT_AREF,   /* Struct#[]: the member the key resolves to */
   BSUP_STRUCT_ASET,   /* Struct#[]=: the member the key resolves to takes the value */
   BSUP_STRUCT_EQ,     /* Struct#== and Data#==: an object of the same class whose members are == */
+  BSUP_STRUCT_EQL,    /* Struct#eql? and Data#eql?: an object of the same class whose members are eql? */
   BSUP_COMP_CLAMP,    /* Comparable#clamp */
   BSUP_COMP_BETWEEN,  /* Comparable#between? */
   BSUP_COMP_OP,       /* Comparable#==, <, <=, > and >= */
@@ -447,7 +448,7 @@ typedef enum { CP_BAM_UNCHECKED, CP_BAM_BUILTIN, CP_BAM_NEVER } CplanBuiltinMiss
 typedef struct { int cls, vis; } CplanCaptureVis;
 typedef struct {
   CplanBuiltinMiss builtin;
-  int *missing, n, class_value;
+  int *missing, n, class_value, class_private;
   CplanCaptureVis *overrides;
   int root_vis, noverrides;
   /* (the classes whose method of the name has cells, a version the run may not have made yet where the capture
@@ -1737,6 +1738,8 @@ int cplan_before_record_alias(Compiler *c, int id, int cls, const char *name);
 /* A known class cannot answer this call, even through a hook or a
    runtime definition. in_proc marks a deferred call on class-method self. */
 int cplan_const_cmethod_unanswered(Compiler *c, int id, int cls, const char *name, int argc, int in_proc);
+/* Does every class value answer name by a method of CRuby's own: Object's, Class's, Module's or Kernel's? */
+int cplan_class_builtin_answers(const char *name);
 /* No class value answers name at this call, including through a builtin
    or method_missing. The call raises after evaluating its operands. */
 int cplan_cls_value_unanswered(Compiler *c, int id, const char *name);
@@ -2406,6 +2409,13 @@ int cplan_super_needs_method_missing(Compiler *c, int id);
 int cplan_cmethod_protected_open(Compiler *c, int id, int owner);
 int cplan_cmethod_visible(Compiler *c, int id, int ci, const char *name);
 int cplan_cmethod_statically_closed(Compiler *c, int id, int k, const char *nm, int mi, const MethodLookup *ml);
+/* What the arms of call id on a class value share when they ask whether class method nm is closed to it: may is 0 where
+   none can be; w is the window the call runs over (analyze.h). Asked once for the call */
+struct ClassValueVis;
+void cplan_class_value_vis(Compiler *c, int id, const char *nm, struct ClassValueVis *q);
+/* ...and class k's arm, whose method is mi: the visibility that refuses the call wherever it runs, SP_VIS_PUBLIC where the
+   call reaches the method, or may (a word that stands after a run of the call, or one the record cannot place) */
+int cplan_class_value_closed(Compiler *c, int id, int k, const char *nm, int mi, const struct ClassValueVis *q);
 /* An inherited Class#new on a constant receiver: SP_VIS_PUBLIC when
    admitted, the refusing visibility otherwise, -1 for any other target.
    Ask fresh during rewriting, as for cplan_const_user. */
@@ -3007,6 +3017,9 @@ int cplan_object_include_method(Compiler *c, const char *name);
 int cplan_program_method_vis(Compiler *c, int node, int ci, const char *m, int inherit);
 /* The physical Object entry behind a Kernel copy, -1 if not applicable. */
 int cplan_object_query_bits(Compiler *c, int id, int ci, const char *name);
+/* The visibility bits (core_bit_of_vis) of the instance method that module_function scope s leaves in its own module k,
+   which no instance scope holds; -1 where s is no such scope, or the module holds an instance method of the name */
+int cplan_module_function_bits(Compiler *c, int k, int s);
 /* Whether an entry found on ci counts as local for method_defined?.
    Excludes inherited-only words and copies hoisted from Kernel. */
 int cplan_method_query_local(Compiler *c, int ci, const char *m);
@@ -4402,5 +4415,14 @@ int cplan_program_defines_builtin_aset(Compiler *c, int cn);
    non-static element (what CRuby's VM answers min/max of via opt_newarray_send
    without building an array). */
 int cplan_array_lit_plain(Compiler *c, int recv);
+
+/* Does the program read the class Array or Hash as a value anywhere
+   (`@cls = Array`, `[Array, Hash]`, `make(Hash)`), other than as a call's
+   receiver, a class test's operand or a superclass? Memoized per node table. */
+int cplan_core_aref_class_valued(Compiler *c);
+
+/* Leading statement count of block `body` that belongs to parameter setup
+   (`bp_rebind`, `destr_splice`, `bs_prologue`) and must be skipped on `redo`. */
+int cplan_block_param_rebind_len(const NodeTable *nt, int body);
 
 #endif

@@ -3382,7 +3382,7 @@ static void emit_block_invoke_spliced(Compiler *c, int site, Buf *b, int indent,
   SpliceNext nx;
   emit_block_next_enter(c, bbody, bd3, bn3, as_expr, want_poly, want_h, ywo, indent, &nx, b);
   int rd_lbl = (bbody >= 0 && vp_first_jump(nt, bbody, VJ_REDO) >= 0) ? redo_label_push(bbody) : 0;
-  int rd_head = rd_lbl ? block_param_rebind_len(nt, bbody) : 0;
+  int rd_head = rd_lbl ? cplan_block_param_rebind_len(nt, bbody) : 0;
   emit_block_spliced_body(c, bbody, bd3, bn3, as_expr, want_ty, want_poly, want_h, ywo, indent, rd_lbl, rd_head, &nx, b);
   if (rd_lbl) g_cg.fn.redo_depth--;
   if (nx.own) {
@@ -5095,11 +5095,23 @@ void emit_walk_ensure_finish(Compiler *c, const EnsureCtx *completed, Buf *b, in
   emit_ensure_exit(c, completed, b, indent);
 }
 
+/* May boxed receiver recv's walk be a generator's (sp_poly_iter_walk): an Enumerator's own, or the one a Dir's
+   or an IO's walk wraps it in? Only those walks have a fiber to close (sp_poly_walk_close); a Hash's or an
+   Array's walks its elements. */
+static int poly_walk_may_be_generator(Compiler *c, int recv) {
+  static int dir = -2, io = -2;
+  if (dir == -2) { dir = builtin_core_class_slot("Dir"); io = builtin_core_class_slot("IO"); }
+  return recv < 0 || dir < 0 || io < 0 || cls_fact_may_hold_builtin(c, recv, CORE_ENUMERATOR) ||
+         cls_fact_may_hold_builtin(c, recv, dir) || cls_fact_may_hold_builtin(c, recv, io);
+}
 /* The region of a boxed receiver's walk, whose generator is closed however the block leaves it. The
-   region and the close are emitted only where the program can tell. */
-PolyWalkRegion emit_poly_walk_open(Compiler *c, Buf *b, int indent) {
+   region and the close are emitted only where the program can tell, and only around a receiver whose walk may
+   be a generator's (poly_walk_may_be_generator): a setjmp region around a Hash's each made the closures of its
+   method allocate their captured locals' cells on entry. */
+PolyWalkRegion emit_poly_walk_open(Compiler *c, int recv, Buf *b, int indent) {
   PolyWalkRegion r = { .loop = g_cg.loop };
   if (g_exc_abort || g_cg.fn.ensure_depth >= MAX_ENSURE_DEPTH || !an_program_sees_close(c)) return r;
+  if (!poly_walk_may_be_generator(c, recv)) return r;
   r.eid = ++g_tmp;
   emit_walk_ensure_open(c, r.eid, b, indent);
   /* (an ensure in the block ends its own jumps there, not in this region) */
@@ -5514,10 +5526,16 @@ int emit_array_filter_loop(Compiler *c, int recv, int block, TyKind rt, const ch
 }
 
 
+void emit_int_block_local_expr(Buf *b, const LocalVar *slot, const char *local, const char *expr) {
+  if (slot && slot->type == TY_POLY) buf_printf(b, "sp_RbVal lv_%s = sp_box_int(%s);", local, expr);
+  else if (slot_is_oint(slot)) buf_printf(b, "sp_oint lv_%s = sp_oint_of(%s);", local, expr);
+  else buf_printf(b, "sp_int lv_%s = %s;", local, expr);
+}
+
 void emit_int_block_local(Buf *b, const LocalVar *slot, const char *local, int temp) {
-  if (slot && slot->type == TY_POLY) buf_printf(b, "sp_RbVal lv_%s = sp_box_int(_t%d);", local, temp);
-  else if (slot_is_oint(slot)) buf_printf(b, "sp_oint lv_%s = sp_oint_of(_t%d);", local, temp);
-  else buf_printf(b, "sp_int lv_%s = _t%d;", local, temp);
+  char expr[24];
+  snprintf(expr, sizeof expr, "_t%d", temp);
+  emit_int_block_local_expr(b, slot, local, expr);
 }
 
 /* Bind one zip block param. A poly slot takes a boxed source; a concrete
@@ -7928,7 +7946,7 @@ static int iter_emit_poly_each_walk(Compiler *c, int id, Buf *b, int indent, con
   else
     buf_printf(b, "_t%d = sp_poly_iter_walk(_t%d);\n", ta, ta);
   PolyWalkRegion region = { 0 };
-  if (!is_rev) region = emit_poly_walk_open(c, b, indent);
+  if (!is_rev) region = emit_poly_walk_open(c, recv, b, indent);
   emit_indent(b, indent); buf_printf(b, "sp_int _t%d = sp_poly_arr_len_ex(_t%d);\n", tn, ta);
   int npp_poly = 0; while (block_param_name(c, block, npp_poly)) npp_poly++;
   int thash = 0, titer = 0, walk_key = 0;
