@@ -14915,6 +14915,9 @@ static void emit_proc_literal_here(Compiler *c, int create, Buf *b) {
 
   /* (the tables and the capture struct, read with the body by proc_same_body: one run of g_pbuf.procs) */
   int head_ok = 1;
+  /* a proc body --stackless-fibers transforms (keyed by its literal): its own function, never one shared by body */
+  int rw_proc = g_stackless_fibers && park_block_transformed(c, literal);
+  if (rw_proc) head_ok = 0;
   if (g_pbuf.procs.len > cap_at) {
     if (meta_n && meta_at + meta_n != cap_at) head_ok = 0;
     else { if (!meta_n) meta_at = cap_at; meta_n = g_pbuf.procs.len - meta_at; }
@@ -15123,9 +15126,13 @@ static void emit_proc_literal_here(Compiler *c, int create, Buf *b) {
   buf_printf(pb, "    for (int _sp_ac = 0; _sp_ac < argc%s && _sp_ac < SP_PROC_ARG_SLOTS; _sp_ac++)"
                  " _sp_proc_poly_args[_sp_ac] = sp_box_nil();\n", has_kwp ? " + _sp_haskw" : "");
   buf_puts(pb, "    _sp_proc_poly_ret = sp_box_nil();\n");
+  char rw_pname[96];
+  snprintf(rw_pname, sizeof rw_pname, "_proc_%s", pid);
+  if (rw_proc) rw_begin(pb, rw_pname, NULL, 0, 0, 1);
   if (pr_lambda) emit_lambda_home_enter(pb);
   emit_proc_result(c, body, pb);
   if (pr_lambda) buf_puts(pb, "    }\n  _pr_done: ;\n  return 0;\n");
+  if (rw_proc) rw_end(c, pb, "return 0;", -1);
   buf_puts(pb, "}\n");
   if (!g_no_root_frame) gc_frame_build(c, pb, proc_frame_ins, decide_node_site(c->nt, create));
   /* One that reads as one written before, with its tables and capture struct, is made from that one

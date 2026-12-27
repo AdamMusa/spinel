@@ -160,6 +160,7 @@ extern int g_stackless_fibers;
 void an_park_plan(Compiler *c);
 int park_fiber_stackless(Compiler *c, int call);
 int park_scope_transformed(Compiler *c, int si);
+int park_block_transformed(Compiler *c, int node);
 int park_site_index(Compiler *c, int node);
 int park_stmt_label(Compiler *c, int node);
 int an_expr_may_raise(Compiler *c, int id);

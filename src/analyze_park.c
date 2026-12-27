@@ -1333,12 +1333,14 @@ void an_park_facts(Compiler *c) {
 int g_stackless_fibers = 0;
 static unsigned char *pl_fiber_ok;   /* [nn] Fiber.new call nodes that are stackless */
 static unsigned char *pl_xform;      /* [ns] method scopes transformed */
+static unsigned char *pl_xform_blk;  /* [nn] lifted block and lambda nodes whose proc bodies are transformed */
 static int *pl_site;                 /* [nn] call node -> its site number in its function (1..), 0 */
 static int *pl_label;                /* [nn] statement node -> the site number labelled before it, 0 */
 static int pl_nn, pl_ns;
 
 int park_fiber_stackless(Compiler *c, int call) { (void)c; return pl_fiber_ok && call >= 0 && call < pl_nn && pl_fiber_ok[call]; }
 int park_scope_transformed(Compiler *c, int si) { (void)c; return pl_xform && si >= 0 && si < pl_ns && pl_xform[si]; }
+int park_block_transformed(Compiler *c, int node) { (void)c; return pl_xform_blk && node >= 0 && node < pl_nn && pl_xform_blk[node]; }
 int park_site_index(Compiler *c, int node) { (void)c; return pl_site && node >= 0 && node < pl_nn ? pl_site[node] : 0; }
 int park_stmt_label(Compiler *c, int node) { (void)c; return pl_label && node >= 0 && node < pl_nn ? pl_label[node] : 0; }
 
@@ -1409,10 +1411,11 @@ void an_park_plan(Compiler *c) {
   p.c = c; p.nt = c->nt; p.par = comp_parent_map(c); p.ns = c->nscopes;
   pk_build(&p);
   int nn = p.nt->count;
-  free(pl_fiber_ok); free(pl_xform); free(pl_site); free(pl_label);
+  free(pl_fiber_ok); free(pl_xform); free(pl_xform_blk); free(pl_site); free(pl_label);
   pl_nn = nn; pl_ns = p.ns;
   pl_fiber_ok = sp_xcalloc((size_t)nn + 1, 1);
   pl_xform = sp_xcalloc((size_t)p.ns + 1, 1);
+  pl_xform_blk = sp_xcalloc((size_t)nn + 1, 1);
   pl_site = sp_xcalloc((size_t)nn + 1, sizeof(int));
   pl_label = sp_xcalloc((size_t)nn + 1, sizeof(int));
   int *roff, *radj, *reid, *off, *adj, *eid;
@@ -1458,7 +1461,18 @@ void an_park_plan(Compiler *c) {
     memset(cand, 0, (size_t)p.procs + 1);
     for (int v = 0; v < p.procs && !why; v++) {
       if (!re[v] || !mp[v] || !pk_is_fn_node(&p, v)) continue;
-      if (v >= p.ns && v != root) { why = "a proc or a block of its own would be transformed"; why_at = p.blk_node[v - p.ns]; break; }
+      if (v >= p.ns && v != root) {
+        /* a proc body: a block a program method keeps, a proc or a lambda, run through sp_proc_call (which only
+           forwards its call); not one with a lambda's return home */
+        int bn0 = p.blk_node[v - p.ns];
+        int lam_ret = 0;
+        if (nt_kind(p.nt, bn0) == NK_LambdaNode)
+          for (int m2 = bn0 + 1; m2 < nn && !lam_ret; m2++) {
+            int x2 = m2; while (x2 >= 0 && x2 != bn0) x2 = p.par[x2];
+            if (x2 == bn0 && nt_kind(p.nt, m2) == NK_ReturnNode) lam_ret = 1;
+          }
+        if (p.blk_kind[v - p.ns] != PK_PROC || lam_ret) { why = "a block run another way, or a lambda with a return"; why_at = bn0; break; }
+      }
       if (v < p.ns) {
         const Scope *m = &c->scopes[v];
         if (m->env_host || m->is_proc_form || m->is_lowered_yield || m->entry != ENTRY_NONE || m->versioned || m->is_ext_entry ||
@@ -1476,6 +1490,7 @@ void an_park_plan(Compiler *c) {
       if (!is_site) continue;
       if (c->nscope[n] != (o < p.ns ? o : c->nscope[p.blk_node[o - p.ns]])) { why = "a site in code spliced from another method"; why_at = n; break; }
       int body = o < p.ns ? c->scopes[o].body : nt_ref(p.nt, p.blk_node[o - p.ns], "body");
+      if (body >= 0 && o >= p.ns && nt_kind(p.nt, body) != NK_StatementsNode) { why = "a block whose body is not a statement list"; why_at = n; break; }
       int st = pl_site_stmt(&p, n, body);
       if (st < 0) { why = "a site the transform cannot re-issue (inside an expression with other calls, a block, or a rescue)"; why_at = n; break; }
       if (site_of[st]) { why = "two sites in one statement"; why_at = n; break; }
@@ -1489,6 +1504,7 @@ void an_park_plan(Compiler *c) {
     if (!why) {
       pl_fiber_ok[p.blk_call[root - p.ns]] = 1;
       for (int v = 0; v < p.ns; v++) if (cand[v]) pl_xform[v] = 1;
+      for (int v = p.ns; v < p.procs; v++) if (cand[v] && v != root) pl_xform_blk[p.blk_node[v - p.ns]] = 1;
       /* number the sites per function, and label their statements */
       for (int st = 0; st < nn; st++) {
         if (!site_of[st]) continue;
