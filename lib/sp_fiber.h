@@ -9,6 +9,7 @@
 #define SP_FIBER_H
 
 #include "sp_gc.h"   /* sp_RbVal */
+#include <stddef.h>
 #include "sp_fiber_ctx.h"
 
 
@@ -57,8 +58,18 @@ void sp_fiber_stack_hint(size_t bytes);
 #define SP_PASS_KW 0x40000000
 /* A raise waiting behind the one in a fiber's inject slot: the scheduler marks obj and msg while it waits. */
 struct sp_fiber_inj{struct sp_fiber_inj*next;const char*cls;const char*msg;void*obj;};
-typedef struct sp_Fiber{sp_fiber_ctx ctx;sp_fiber_ctx caller_ctx;char*stack;size_t stack_size;int state;int transferred;sp_RbVal yielded_value;sp_RbVal resumed_value;void(*body)(struct sp_Fiber*);void*user_data;int saved_exc_top;int saved_catch_top;void*exc_ctx;int raised;const char*raised_cls;const char*raised_msg;void*raised_obj;int inject;int inject_defer;const char*inj_cls;const char*inj_msg;void*inj_obj;struct sp_fiber_inj*inj_qh;struct sp_fiber_inj*inj_qt;/* raises waiting behind the one in the slot, first in first out (sp_fiber_set_raise_inject_behind_exit) */void*storage;void*attrs;/* per-fiber attributes (Fiber.attr_accessor): a table of the fiber's own, never copied into a new fiber as `storage` is */void***saved_roots;int saved_nroots;int saved_roots_cap;struct sp_Fiber*resumer;/* the fiber suspended inside #resume of this one, until it returns: the chain from the running fiber back to the root is what the collector roots; every other suspended fiber lives by reference (#4525) */const char*birth_file;sp_int birth_line;int pass_argc;unsigned char pass_kw;/* the last of those values is the call's keywords (`resume(1, k: 2)`), which a block taking keywords binds by name */unsigned owner;/* id + 1 of the thread that made it (#6110); 0: no owner */struct sp_Fiber*return_to;/* where it goes if it ends after a transfer: the innermost fiber still inside a resume (NULL: the thread's main fiber) */unsigned char thread_main;/* a Thread's own fiber (its main fiber) */unsigned char blocking;/* Fiber.new(blocking: true), or inside Fiber.blocking { } */unsigned char stack_released;/* its stack went back to the cache when its thread ended (sp_fiber_release_stack) */struct sp_Proc*consumer;/* a generator fiber's: the block Enumerator#each is walking it with (sp_enum_gen_each), whose shape the helper's trampoline block takes (sp_proc_take_shape); NULL: no block, or another walk *//* how many values the first resume passed (-1: not known), so |a| can tell resume(1, 2) from resume([1, 2]) *//* the Fiber.new site, for #inspect */
+typedef struct sp_Fiber{
+  /* ---- what every fiber has: a stackless one (--stackless-fibers) is only this part, allocated to SP_FIBER_SLIM ----
+     stackless: no stack of its own; its body runs on its resumer's stack, and a park leaves the frames of the
+     functions between the body and Fiber.yield in sl_frames (sl_len bytes of records) */
+  unsigned char stackless;unsigned char pass_kw;/* the last of the passed values is the call's keywords (`resume(1, k: 2)`), which a block taking keywords binds by name */
+  int state;int pass_argc;unsigned owner;/* id + 1 of the thread that made it (#6110); 0: no owner */unsigned sl_len;
+  sp_RbVal yielded_value;sp_RbVal resumed_value;void(*body)(struct sp_Fiber*);void*user_data;void*sl_frames;
+  struct sp_Fiber*resumer;/* the fiber suspended inside #resume of this one, until it returns: the chain from the running fiber back to the root is what the collector roots; every other suspended fiber lives by reference (#4525) */
   unsigned long long uid;           /* never reused, as an address may be once the Fiber is collected: a Mutex's owner Fiber is this (0: none made) */
+  const char*birth_file;sp_int birth_line;/* the Fiber.new site, for #inspect */
+  /* ---- the rest: a fiber with a stack ---- */
+  sp_fiber_ctx ctx;sp_fiber_ctx caller_ctx;char*stack;size_t stack_size;int transferred;int saved_exc_top;int saved_catch_top;void*exc_ctx;int raised;const char*raised_cls;const char*raised_msg;void*raised_obj;int inject;int inject_defer;const char*inj_cls;const char*inj_msg;void*inj_obj;struct sp_fiber_inj*inj_qh;struct sp_fiber_inj*inj_qt;/* raises waiting behind the one in the slot, first in first out (sp_fiber_set_raise_inject_behind_exit) */void*storage;void*attrs;/* per-fiber attributes (Fiber.attr_accessor): a table of the fiber's own, never copied into a new fiber as `storage` is */void***saved_roots;int saved_nroots;int saved_roots_cap;struct sp_Fiber*return_to;/* where it goes if it ends after a transfer: the innermost fiber still inside a resume (NULL: the thread's main fiber) */unsigned char thread_main;/* a Thread's own fiber (its main fiber) */unsigned char blocking;/* Fiber.new(blocking: true), or inside Fiber.blocking { } */unsigned char stack_released;/* its stack went back to the cache when its thread ended (sp_fiber_release_stack) */struct sp_Proc*consumer;/* a generator fiber's: the block Enumerator#each is walking it with (sp_enum_gen_each), whose shape the helper's trampoline block takes (sp_proc_take_shape); NULL: no block, or another walk *//* how many values the first resume passed (-1: not known), so |a| can tell resume(1, 2) from resume([1, 2]) *//* the Fiber.new site, for #inspect */
   struct sp_imask *imask;           /* on a thread's home fiber: the thread's Thread.handle_interrupt masks, innermost entry first (NULL: none) */
   /* `$~`: a fiber has its own (CRuby), kept here while another runs
      (sp_re_slot_new; NULL: it has none yet). One that shares (re_shared)
@@ -78,12 +89,9 @@ typedef struct sp_Fiber{sp_fiber_ctx ctx;sp_fiber_ctx caller_ctx;char*stack;size
   struct sp_Fiber *caller_fiber;    /* who switched into us (the swap-out target) */
 #endif
 unsigned char asking_name;/* inside a class method name a NoMethodError text asks (sp_nomethod_user_class_name) */
-  /* a stackless fiber (--stackless-fibers): no stack of its own; its body runs on its resumer's stack, and a park
-     leaves the frames of the functions between the body and Fiber.yield in sl_frames (sl_len bytes of records) */
-  unsigned char stackless;
-  void *sl_frames;
-  unsigned sl_len;
 }sp_Fiber;
+/* the size of a stackless fiber's allocation: the fields every fiber has */
+#define SP_FIBER_SLIM (offsetof(sp_Fiber, birth_line) + sizeof(sp_int))
 /* A thread's fiber is done with its stack once its body has returned and the
    worker has switched off it: the stack goes back to the cache (sp_fiber.c). */
 void sp_fiber_release_stack(sp_Fiber *f);

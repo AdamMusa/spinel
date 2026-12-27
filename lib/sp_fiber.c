@@ -1179,7 +1179,7 @@ static void sp_Fiber_fin(void *p) {
   if (f->tsan_fiber) __tsan_destroy_fiber(f->tsan_fiber);
 #endif
 }
-static void sp_Fiber_scan(void*p){sp_Fiber*f=(sp_Fiber*)p;if(f->sl_frames)sp_gc_mark(f->sl_frames);if(f->user_data)sp_gc_mark(f->user_data);if(f->storage)sp_gc_mark(f->storage);if(f->attrs)sp_gc_mark(f->attrs);if(f->tls)sp_gc_mark(f->tls);if(f->consumer)sp_gc_mark(f->consumer);if(f->return_to)sp_gc_mark(f->return_to);if(f->re_owner)sp_gc_mark(f->re_owner);sp_re_slot_mark(f->re_slot);
+static void sp_Fiber_scan(void*p){sp_Fiber*f=(sp_Fiber*)p;if(f->sl_frames)sp_gc_mark(f->sl_frames);if(f->user_data)sp_gc_mark(f->user_data);if(f->stackless){if(f->resumer)sp_gc_mark(f->resumer);return;}if(f->storage)sp_gc_mark(f->storage);if(f->attrs)sp_gc_mark(f->attrs);if(f->tls)sp_gc_mark(f->tls);if(f->consumer)sp_gc_mark(f->consumer);if(f->return_to)sp_gc_mark(f->return_to);if(f->re_owner)sp_gc_mark(f->re_owner);sp_re_slot_mark(f->re_slot);
   /* a reachable suspended fiber keeps what its stack holds (its published
      roots); the running one's roots are live, a dead one's are gone */
   if(f!=sp_fiber_collecting&&f!=sp_fiber_current&&f->state!=3)sp_fiber_mark_roots(f);}
@@ -1631,6 +1631,7 @@ sp_bool sp_Fiber_alive(sp_Fiber*f){return f->state!=3;}
 /* A main fiber -- the root (no stack of its own) or a Thread's -- is
    blocking; a Fiber.new one only when asked to be. */
 sp_bool sp_Fiber_blocking_p(sp_Fiber*f){
+  if(f->stackless)return 0;   /* (a stackless fiber has none of the fields below: SP_FIBER_SLIM) */
   return f->stack==NULL||f->thread_main||f->blocking;
 }
 sp_Fiber*sp_Fiber_at(sp_Fiber*f,const char*file,sp_int line){if(f){f->birth_file=file;f->birth_line=line;}return f;}
@@ -1824,7 +1825,10 @@ typedef struct { size_t len; unsigned char data[]; } sp_rw_frames_obj;
 static void sp_rw_frames_scan(void *p) { sp_rw_frames_obj *o = (sp_rw_frames_obj *)p; sp_rw_mark_span(o->data, o->len); }
 
 sp_Fiber *sp_Fiber_new_stackless(void (*body)(sp_Fiber *)) {
-  sp_Fiber *f = (sp_Fiber *)sp_gc_alloc(sizeof(sp_Fiber), NULL, sp_Fiber_scan);
+  /* only the fields every fiber has: no code reads past them for a stackless one (the plan keeps a program that
+     transfers, kills, raises into or reads the storage of a fiber off the stackless path) */
+  sp_Fiber *f = (sp_Fiber *)sp_gc_alloc(SP_FIBER_SLIM, NULL, sp_Fiber_scan);
+  memset(f, 0, SP_FIBER_SLIM);
   f->uid = SP_ATOMIC_ADD_FETCH(&sp_fiber_uid_next, 1, __ATOMIC_RELAXED);
   f->stackless = 1;
   f->state = 0; f->body = body;
@@ -1835,7 +1839,7 @@ sp_Fiber *sp_Fiber_new_stackless(void (*body)(sp_Fiber *)) {
   return f;
 }
 size_t sp_fiber_stackless_bytes(sp_Fiber *f) {
-  size_t n = sizeof(sp_Fiber);
+  size_t n = f && f->stackless ? SP_FIBER_SLIM : sizeof(sp_Fiber);
   if (f && f->sl_frames) n += sizeof(sp_rw_frames_obj) + ((sp_rw_frames_obj *)f->sl_frames)->len;
   return n;
 }

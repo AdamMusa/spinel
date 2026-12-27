@@ -1425,12 +1425,25 @@ void an_park_plan(Compiler *c) {
   unsigned char *cand = sp_xcalloc((size_t)p.procs + 1, 1);
   int *site_of = sp_xcalloc((size_t)nn + 1, sizeof(int));   /* call node -> its statement + 1, while a root is judged */
   const char *verbose = getenv("SPINEL_STACKLESS_VERBOSE");
+  /* A stackless fiber has only the fields every fiber has (SP_FIBER_SLIM): a program that may transfer to, kill,
+     raise into, or read the storage or backtrace of a fiber keeps every fiber's stack. */
+  const char *off_why = NULL; int off_at = -1;
+  NT_FOREACH_KIND(p.nt, NK_CallNode, n) {
+    const char *nm = nt_str(p.nt, n, "name");
+    int recv = nt_ref(p.nt, n, "receiver");
+    if (!nm || recv < 0) continue;
+    if (sp_streq(nm, "transfer") || sp_streq(nm, "kill") || sp_streq(nm, "backtrace") || sp_streq(nm, "backtrace_locations") ||
+        sp_streq(nm, "storage") || sp_streq(nm, "storage=") || sp_streq(nm, "blocking?") ||
+        (sp_streq(nm, "raise") && (infer_type(c, recv) == TY_FIBER || infer_type(c, recv) == TY_POLY))) {
+      off_why = "the program may transfer to, kill, raise into, or read the storage of a fiber"; off_at = n; break;
+    }
+  }
   for (int r = 0; r < p.nroots; r++) {
     int root = p.roots[r];
     if (root < p.ns) continue;   /* (only a Fiber.new body is a stackless root) */
     pk_closure(&p, root, cut, off, adj, eid, roff, radj, reid, mp, re, q, &nf, &nsites);
-    const char *why = NULL; int why_at = -1;
-    if (!(mp[root])) why = "never parks";
+    const char *why = off_why; int why_at = off_at;
+    if (!why && !(mp[root])) why = "never parks";
     /* blockers: as the report judges them */
     for (int i = 0; i < p.nop && !why; i++) {
       PkOpaque *o = &p.op[i];
