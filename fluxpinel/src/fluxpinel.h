@@ -517,6 +517,26 @@ static inline void fx_strs_insert(sp_StrArray *a, sp_int i, const char *s) {
   sp_StrArray_insert_e(a, i, h);
 }
 
+/* An absolute path: one from the root, and on Windows one from a drive
+   ("C:/a", "C:\\a"), as the shim of spinel and Ruby there take it. */
+static inline int fx_path_abs(const char *p) {
+#ifdef _WIN32
+  if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && (p[2] == '/' || p[2] == '\\'))
+    return 1;
+#endif
+  return p[0] == '/';
+}
+
+/* The separator of a list of directories (RUBYLIB, PATH, GEM_PATH, the
+   lists of the build): ';' on Windows, where a path has a drive's colon. */
+#ifdef _WIN32
+#define FX_PATH_SEP ';'
+#define FX_PATH_SEP_S ";"
+#else
+#define FX_PATH_SEP ':'
+#define FX_PATH_SEP_S ":"
+#endif
+
 /* fx_tu.c: FX_UNLOCKED keeps the call state of this thread over a wait */
 static void fx_park_save(FxPark *p) {
   p->kwhash = L.kwhash;
