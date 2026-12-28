@@ -1558,12 +1558,18 @@ void an_park_plan(Compiler *c) {
     for (int i = 0; i < nnr; i++) p.rpar[i] = -1;
     int *stk = sp_xmalloc(sizeof(int) * ((size_t)nnr + 1)), sp = 0;
     unsigned char *seen = sp_xcalloc((size_t)nnr + 1, 1);
-    if (p.nt->root_id >= 0) { stk[sp++] = p.nt->root_id; seen[p.nt->root_id] = 1; }
-    while (sp > 0) {
-      int u = stk[--sp], ch;
-      for (NtChildIter it = nt_children(p.nt, u); nt_child_next(p.nt, &it, &ch); )
-        if (ch >= 0 && ch < nnr && !seen[ch]) { seen[ch] = 1; p.rpar[ch] = u; stk[sp++] = ch; }
+    /* (from every file's program: a required file's tree is a program of its own) */
+    NT_FOREACH_KIND(p.nt, NK_ProgramNode, root) {
+      if (seen[root]) continue;
+      seen[root] = 1; stk[sp++] = root;
+      while (sp > 0) {
+        int u = stk[--sp], ch;
+        for (NtChildIter it = nt_children(p.nt, u); nt_child_next(p.nt, &it, &ch); )
+          if (ch >= 0 && ch < nnr && !seen[ch]) { seen[ch] = 1; p.rpar[ch] = u; stk[sp++] = ch; }
+      }
     }
+    /* (a node no program reaches keeps the table's parent) */
+    for (int i = 0; i < nnr; i++) if (!seen[i]) p.rpar[i] = p.par[i];
     free(stk); free(seen);
   }
   pk_build(&p);
