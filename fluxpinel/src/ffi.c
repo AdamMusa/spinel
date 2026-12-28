@@ -109,8 +109,10 @@ static ffi_type *fx_ffi_ctype(FxFfiType t) {
   case FX_FT_UINT16: return &ffi_type_uint16;
   case FX_FT_INT8: return &ffi_type_sint8;
   case FX_FT_UINT8: return &ffi_type_uint8;
-  case FX_FT_LONG: return &ffi_type_slong;
-  case FX_FT_SIZE_T: return &ffi_type_ulong;
+  /* "long" and "size_t" are as wide as the word (sp_int), as Spinel
+     compiles them: 64 bits on Windows too, where C's long is 32 */
+  case FX_FT_LONG: return sizeof(intptr_t) == 8 ? &ffi_type_sint64 : &ffi_type_sint32;
+  case FX_FT_SIZE_T: return sizeof(size_t) == 8 ? &ffi_type_uint64 : &ffi_type_uint32;
   case FX_FT_INT64: return &ffi_type_sint64;
   case FX_FT_UINT64: return &ffi_type_uint64;
   case FX_FT_FLOAT: return &ffi_type_float;
@@ -820,8 +822,8 @@ typedef union {
   uint32_t u32;
   int64_t i64;
   uint64_t u64;
-  long l;
-  unsigned long ul;
+  intptr_t l;
+  size_t ul;
   float f;
   double d;
   const void *p;
@@ -845,8 +847,8 @@ static void fx_ffi_arg(FxFfiType t, sp_RbVal v, FxFfiSlot *s, void **heap) {
   case FX_FT_UINT16: s->u16 = (uint16_t)fx_ffi_int(v); break;
   case FX_FT_INT8: s->i8 = (int8_t)fx_ffi_int(v); break;
   case FX_FT_UINT8: s->u8 = (uint8_t)fx_ffi_int(v); break;
-  case FX_FT_LONG: s->l = (long)fx_ffi_int(v); break;
-  case FX_FT_SIZE_T: s->ul = (unsigned long)fx_ffi_int(v); break;
+  case FX_FT_LONG: s->l = (intptr_t)fx_ffi_int(v); break;
+  case FX_FT_SIZE_T: s->ul = (size_t)fx_ffi_int(v); break;
   case FX_FT_INT64: s->i64 = fx_ffi_int(v); break;
   case FX_FT_UINT64: s->u64 = (uint64_t)fx_ffi_int(v); break;
   case FX_FT_BOOL: s->i32 = sp_poly_truthy(v) ? 1 : 0; break;
@@ -942,8 +944,8 @@ static sp_RbVal fx_ffi_c_value(FxFfiType t, const void *p) {
   case FX_FT_INT8: return sp_box_int(*(const int8_t *)p);
   case FX_FT_UINT8: return sp_box_int(*(const uint8_t *)p);
   case FX_FT_BOOL: return sp_box_bool(*(const int32_t *)p != 0);
-  case FX_FT_LONG: return sp_box_int(*(const long *)p);
-  case FX_FT_SIZE_T: return sp_box_int((sp_int) * (const unsigned long *)p);
+  case FX_FT_LONG: return sp_box_int(*(const intptr_t *)p);
+  case FX_FT_SIZE_T: return sp_box_int((sp_int) * (const size_t *)p);
   case FX_FT_INT64: return sp_box_int(*(const int64_t *)p);
   case FX_FT_UINT64: return sp_box_int((sp_int) * (const uint64_t *)p);
   case FX_FT_FLOAT: return sp_box_float(*(const float *)p);
