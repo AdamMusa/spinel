@@ -11373,27 +11373,121 @@ static int rw_write_var(const NodeTable *nt, int w) {
   for (int i = 0; i < g_rw_nvar; i++) if (sp_streq(g_rw_var[i], cn)) return i;
   return -1;
 }
-static void rw_site_dead(Compiler *c, int site, unsigned char *dead) {
+/* a break, next, redo or retry under n, outside the closures it holds (one leaves for a place this does not
+   follow) */
+static int rw_has_jump(const NodeTable *nt, int n, int depth) {
+  if (n < 0 || depth > 400) return 0;
+  NodeKind k = nt_kind(nt, n);
+  if (k == NK_BreakNode || k == NK_NextNode || k == NK_RedoNode || k == NK_RetryNode) return 1;
+  if (k == NK_DefNode || k == NK_BlockNode || k == NK_LambdaNode) return 0;
+  int ch;
+  for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); ) if (rw_has_jump(nt, ch, depth + 1)) return 1;
+  return 0;
+}
+/* After a park site, what comes first for the local `name` on the paths that follow: a read (RW_RD, kept live), a write
+   on every path before any read (RW_WR, dead at the site: what the record would restore is overwritten), or neither
+   so far (RW_NO). Anything this does not follow -- a jump, a closure naming it, a loop that reads it, an unfamiliar
+   construct that reads it -- counts as a read. */
+enum { RW_NO = 0, RW_RD = 1, RW_WR = 2 };
+static int rw_fwd(const NodeTable *nt, int n, const char *name, int depth) {
+  if (n < 0) return RW_NO;
+  if (depth > 200) return RW_RD;
+  NodeKind k = nt_kind(nt, n);
+  switch (k) {
+  case NK_DefNode: return RW_NO;
+  case NK_BreakNode: case NK_NextNode: case NK_RedoNode: case NK_RetryNode: return RW_RD;
+  case NK_LocalVariableWriteNode: {
+    int r = rw_fwd(nt, nt_ref(nt, n, "value"), name, depth + 1);
+    if (r != RW_NO) return r;
+    return sp_streq(nt_str(nt, n, "name"), name) && nt_int(nt, n, "depth", 0) == 0 ? RW_WR : RW_NO;
+  }
+  case NK_ReturnNode: {
+    int r = rw_reads_local(nt, n, name, 0) ? RW_RD : RW_NO;
+    return r != RW_NO ? r : RW_WR;   /* (the frame ends: nothing reads it again) */
+  }
+  case NK_StatementsNode: case NK_ParenthesesNode: {
+    int bc = 0; const int *body = NULL;
+    if (k == NK_StatementsNode) body = nt_arr(nt, n, "body", &bc);
+    else { int b = nt_ref(nt, n, "body"); if (b >= 0) return rw_fwd(nt, b, name, depth + 1); }
+    for (int i = 0; i < bc; i++) { int r = rw_fwd(nt, body[i], name, depth + 1); if (r != RW_NO) return r; }
+    return RW_NO;
+  }
+  case NK_IfNode: case NK_UnlessNode: {
+    int r = rw_fwd(nt, nt_ref(nt, n, "predicate"), name, depth + 1);
+    if (r != RW_NO) return r;
+    int a = rw_fwd(nt, nt_ref(nt, n, "statements"), name, depth + 1);
+    int e = nt_ref(nt, n, k == NK_IfNode ? "subsequent" : "else_clause");
+    if (e < 0 && k == NK_IfNode) e = nt_ref(nt, n, "else_clause");
+    int b = rw_fwd(nt, e, name, depth + 1);
+    if (a == RW_RD || b == RW_RD) return RW_RD;
+    return a == RW_WR && b == RW_WR ? RW_WR : RW_NO;
+  }
+  case NK_ElseNode: return rw_fwd(nt, nt_ref(nt, n, "statements"), name, depth + 1);
+  case NK_WhileNode: case NK_UntilNode: return rw_reads_local(nt, n, name, 0) || rw_has_jump(nt, n, 0) ? RW_RD : RW_NO;
+  default:
+    return rw_reads_local(nt, n, name, 0) || rw_has_jump(nt, n, 0) ? RW_RD : RW_NO;
+  }
+}
+static void rw_site_dead(Compiler *c, int site, unsigned char *dead, int def_node) {
   const NodeTable *nt = c->nt;
   const int *ch = NULL;
   if (site < 0 || park_site_regions(c, site, &ch) > 0) return;
   const int *par = comp_parent_map(c);
-  int stmt = site, q = par[site];
-  /* `x = <site>`: x, unless the site's call reads it */
-  if (q >= 0 && nt_kind(nt, q) == NK_LocalVariableWriteNode && nt_ref(nt, q, "value") == site) {
-    int v = rw_write_var(nt, q);
-    if (v >= 0 && !rw_reads_local(nt, site, nt_str(nt, q, "name"), 0)) dead[v] = 1;
-    stmt = q; q = par[q];
-  }
-  /* the statement after it, `y = e` with e not reading y: y */
-  if (q < 0 || nt_kind(nt, q) != NK_StatementsNode) return;
-  int bc = 0; const int *body = nt_arr(nt, q, "body", &bc);
-  for (int i = 0; i + 1 < bc; i++)
-    if (body[i] == stmt) {
-      int w = body[i + 1], v = rw_write_var(nt, w);
-      if (v >= 0 && !rw_reads_local(nt, nt_ref(nt, w, "value"), nt_str(nt, w, "name"), 0)) dead[v] = 1;
-      break;
+  int sidx = site < c->node_cap ? c->nscope[site] : -1;
+  Scope *sc = sidx >= 0 && sidx < c->nscopes ? &c->scopes[sidx] : NULL;
+  /* the site's statement: the innermost ancestor a statement list holds */
+  int stmt = site;
+  while (stmt >= 0 && par[stmt] >= 0 && nt_kind(nt, par[stmt]) != NK_StatementsNode) stmt = par[stmt];
+  if (stmt < 0 || par[stmt] < 0) return;
+  /* the candidates: this frame's locals a plain write names */
+  for (int i = 0; i < g_rw_nvar; i++) {
+    const char *cv = g_rw_var[i];
+    if (strncmp(cv, "lv_", 3) != 0) continue;
+    const char *nm = NULL;
+    if (sc) for (int j = 0; j < sc->nlocals; j++) {
+      const char *ln = sc->locals[j].name;
+      if (ln && sp_streq(cv + 3, rename_local(ln))) { nm = ln; if (sc->locals[j].is_cell) nm = NULL; break; }
     }
+    if (!nm) continue;
+    int r;
+    /* the statement itself: re-issued on a rewind, so what it reads before the site is read again; `x = <...site...>`
+       writes x after it */
+    if (nt_kind(nt, stmt) == NK_LocalVariableWriteNode && sp_streq(nt_str(nt, stmt, "name"), nm) &&
+        nt_int(nt, stmt, "depth", 0) == 0)
+      r = rw_reads_local(nt, nt_ref(nt, stmt, "value"), nm, 0) || rw_has_jump(nt, stmt, 0) ? RW_RD : RW_WR;
+    else
+      r = rw_reads_local(nt, stmt, nm, 0) || rw_has_jump(nt, stmt, 0) ? RW_RD : RW_NO;
+    /* then what follows, climbing out through the constructs the statement sits in */
+    int cur = stmt;
+    while (r == RW_NO) {
+      int list = par[cur];
+      if (list < 0 || nt_kind(nt, list) != NK_StatementsNode) { r = RW_RD; break; }
+      int bc = 0, i0 = -1; const int *body = nt_arr(nt, list, "body", &bc);
+      for (int q = 0; q < bc; q++) if (body[q] == cur) i0 = q;
+      if (i0 < 0) { r = RW_RD; break; }
+      for (int q = i0 + 1; q < bc && r == RW_NO; q++) r = rw_fwd(nt, body[q], nm, 0);
+      if (r != RW_NO) break;
+      int g = par[list];
+      if (g < 0) { r = RW_RD; break; }
+      if (g == def_node) { r = RW_WR; break; }   /* (the method's end: nothing reads it again) */
+      NodeKind gk = nt_kind(nt, g);
+      if (gk == NK_WhileNode || gk == NK_UntilNode) {
+        if (rw_reads_local(nt, g, nm, 0)) { r = RW_RD; break; }
+      } else if (!(gk == NK_IfNode || gk == NK_UnlessNode || gk == NK_ElseNode || gk == NK_ParenthesesNode ||
+                   (gk == NK_BeginNode && nt_ref(nt, g, "rescue_clause") < 0 && nt_ref(nt, g, "ensure_clause") < 0))) {
+        r = RW_RD; break;
+      }
+      /* (out of an if's branch, past its else, to the statement holding the construct) */
+      cur = g;
+      while (par[cur] >= 0 && nt_kind(nt, par[cur]) != NK_StatementsNode) {
+        NodeKind pk = nt_kind(nt, par[cur]);
+        if (!(pk == NK_IfNode || pk == NK_UnlessNode || pk == NK_ElseNode)) { cur = -1; break; }
+        cur = par[cur];
+      }
+      if (cur < 0 || par[cur] < 0) { r = RW_RD; break; }
+    }
+    if (r == RW_WR) dead[i] = 1;
+  }
 }
 static void rw_end(Compiler *c, Buf *b, const char *ret_stmt, int def_node) {
   /* every labelled statement's call wrapped, and every wrapped call labelled */
@@ -11408,7 +11502,7 @@ static void rw_end(Compiler *c, Buf *b, const char *ret_stmt, int def_node) {
      ensure begins only, where nothing but that write follows the re-issued call */
   int nv = g_rw_nvar;
   unsigned char *dead = sp_xcalloc((size_t)(g_rw_max + 1) * (size_t)(nv > 0 ? nv : 1), 1), *anylive = sp_xcalloc((size_t)(nv > 0 ? nv : 1), 1);
-  for (int k = 1; k <= g_rw_max; k++) if (g_rw_labelled[k]) rw_site_dead(c, g_rw_site_node[k], dead + (size_t)k * (size_t)nv);
+  for (int k = 1; k <= g_rw_max; k++) if (g_rw_labelled[k]) rw_site_dead(c, g_rw_site_node[k], dead + (size_t)k * (size_t)nv, def_node);
   for (int k = 1; k <= g_rw_max; k++) if (g_rw_labelled[k]) for (int i = 0; i < nv; i++) if (!dead[(size_t)k * (size_t)nv + i]) anylive[i] = 1;
   /* a frame with no local live at any site and one site, outside the begins: no record at all -- an unwind passes
      it by (pushing nothing), a rewind goes to its one site (popping nothing), so the records stay in step */
