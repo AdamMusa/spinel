@@ -1185,8 +1185,8 @@ static void sp_Fiber_fin(void *p) {
 #endif
 }
 static void sp_rw_mark_span(const unsigned char *base, size_t len);
-#define SP_FIBER_CAP_AT (((SP_FIBER_SLIM) + 15u) & ~(size_t)15u)
-static void sp_Fiber_scan(void*p){sp_Fiber*f=(sp_Fiber*)p;if(f->sl_capin){void(*in)(void*);memcpy(&in,(char*)f+SP_FIBER_CAP_AT,sizeof in);in(f->user_data);}else if(f->user_data)sp_gc_mark(f->user_data);if(f->stackless){if(f->resumer)sp_gc_mark(f->resumer);if(f->sl_frames&&f->sl_len)sp_rw_mark_span((const unsigned char*)f->sl_frames,f->sl_len);return;}if(f->storage)sp_gc_mark(f->storage);if(f->attrs)sp_gc_mark(f->attrs);if(f->tls)sp_gc_mark(f->tls);if(f->consumer)sp_gc_mark(f->consumer);if(f->return_to)sp_gc_mark(f->return_to);if(f->re_owner)sp_gc_mark(f->re_owner);sp_re_slot_mark(f->re_slot);
+#define SP_FIBER_CAP_AT (((SP_FIBER_SLIM) + 7u) & ~(size_t)7u)   /* the captures' scan, then the captures (8 bytes on) */
+static void sp_Fiber_scan(void*p){sp_Fiber*f=(sp_Fiber*)p;if(f->sl_capin&SP_SL_CAPS_IN){void(*in)(void*);memcpy(&in,(char*)f+SP_FIBER_CAP_AT,sizeof in);in(f->user_data);}else if(f->user_data)sp_gc_mark(f->user_data);if(f->stackless){if(f->resumer)sp_gc_mark(f->resumer);if(f->sl_frames&&f->sl_len)sp_rw_mark_span((const unsigned char*)f->sl_frames,f->sl_len);return;}if(f->storage)sp_gc_mark(f->storage);if(f->attrs)sp_gc_mark(f->attrs);if(f->tls)sp_gc_mark(f->tls);if(f->consumer)sp_gc_mark(f->consumer);if(f->return_to)sp_gc_mark(f->return_to);if(f->re_owner)sp_gc_mark(f->re_owner);sp_re_slot_mark(f->re_slot);
   /* a reachable suspended fiber keeps what its stack holds (its published
      roots); the running one's roots are live, a dead one's are gone */
   if(f!=sp_fiber_collecting&&f!=sp_fiber_current&&f->state!=3)sp_fiber_mark_roots(f);}
@@ -1642,7 +1642,7 @@ sp_bool sp_Fiber_blocking_p(sp_Fiber*f){
   if(f->stackless)return 0;   /* (a stackless fiber has none of the fields below: SP_FIBER_SLIM) */
   return f->stack==NULL||f->thread_main||f->blocking;
 }
-sp_Fiber*sp_Fiber_at(sp_Fiber*f,const char*file,sp_int line){if(f){f->birth_file=file;f->birth_line=line;}return f;}
+sp_Fiber*sp_Fiber_at(sp_Fiber*f,const char*file,sp_int line){if(f){f->birth_file=file;f->birth_line=line>INT_MAX?INT_MAX:(int)line;}return f;}
 /* Fiber#inspect: CRuby's #<Fiber:0xADDR file:line (status)>. Only the
    running fiber is "resumed"; one waiting in #resume of another is
    "suspended by resuming". */
@@ -1789,7 +1789,13 @@ void *sp_rw_push_slow(const sp_rw_desc *d) {
     if (sp_rw_hint[h].body == f->body && sp_rw_hint[h].len >= f->sl_len + total) first = sp_rw_hint[h].len; }
   size_t nc = f->sl_cap ? (size_t)f->sl_cap * 2 : first;
   while (nc < f->sl_len + total) nc *= 2;
-  void *nb = realloc(f->sl_frames, nc);
+  void *nb;
+  if (f->sl_capin & SP_SL_FRAMES_IN) {   /* (out of the fiber's allocation) */
+    nb = malloc(nc);
+    if (nb && f->sl_len) memcpy(nb, f->sl_frames, f->sl_len);
+    f->sl_capin &= (unsigned char)~SP_SL_FRAMES_IN;
+  }
+  else nb = realloc(f->sl_frames, nc);
   if (!nb) sp_oom_die();
   f->sl_frames = nb; f->sl_cap = (unsigned)nc;
   return sp_rw_push(d);
@@ -1823,14 +1829,30 @@ static void sp_rw_mark_span(const unsigned char *base, size_t len) {
 }
 /* (an unwind writes into the fiber's own buffer, which its scan marks: the fiber is rooted while it runs) */
 void sp_rw_mark_buffer(void) {}
-/* a stackless fiber's frames buffer goes when the fiber does */
-static void sp_Fiber_sl_fin(void *p) { sp_Fiber *f = (sp_Fiber *)p; free(f->sl_frames); f->sl_frames = NULL; }
+/* a stackless fiber's frames buffer goes when the fiber does, or when it ends (one in its allocation stays there) */
+static void sp_sfiber_frames_free(sp_Fiber *f) {
+  if (!(f->sl_capin & SP_SL_FRAMES_IN)) free(f->sl_frames);
+  f->sl_frames = NULL; f->sl_cap = 0; f->sl_capin &= (unsigned char)~SP_SL_FRAMES_IN;
+}
+static void sp_Fiber_sl_fin(void *p) { sp_sfiber_frames_free((sp_Fiber *)p); }
+/* the first frames buffer a fiber of this body gets in its own allocation: what its body's fibers parked with last */
+static unsigned sp_rw_hint_for(void (*body)(sp_Fiber *)) {
+  unsigned h = (unsigned)(((uintptr_t)body >> 4) & 31u);
+  return sp_rw_hint[h].body == body ? (unsigned)SP_RW_ALIGN(sp_rw_hint[h].len) : 0;
+}
+static void sp_sfiber_frames_in(sp_Fiber *f, size_t at, unsigned n) {
+  if (!n) return;
+  f->sl_frames = (char *)f + at; f->sl_cap = n; f->sl_capin |= SP_SL_FRAMES_IN;
+}
 
 sp_Fiber *sp_Fiber_new_stackless(void (*body)(sp_Fiber *)) {
   /* only the fields every fiber has: no code reads past them for a stackless one (the plan keeps a program that
      transfers, kills, raises into or reads the storage of a fiber off the stackless path) */
-  sp_Fiber *f = (sp_Fiber *)sp_gc_alloc(SP_FIBER_SLIM, sp_Fiber_sl_fin, sp_Fiber_scan);
+  unsigned fr = sp_rw_hint_for(body);
+  size_t at = SP_RW_ALIGN(SP_FIBER_SLIM);
+  sp_Fiber *f = (sp_Fiber *)sp_gc_alloc(at + fr, sp_Fiber_sl_fin, sp_Fiber_scan);
   memset(f, 0, SP_FIBER_SLIM);
+  sp_sfiber_frames_in(f, at, fr);
   f->uid = SP_ATOMIC_ADD_FETCH(&sp_fiber_uid_next, 1, __ATOMIC_RELAXED);
   f->stackless = 1;
   sp_sl_land_hook = sp_sfiber_land;
@@ -1843,9 +1865,11 @@ sp_Fiber *sp_Fiber_new_stackless(void (*body)(sp_Fiber *)) {
 }
 sp_Fiber *sp_Fiber_new_stackless_cap(void (*body)(sp_Fiber *), size_t cap_size, void (*scan_in)(void *)) {
   /* the slim record, the captures' scan, the captures: one object */
-  size_t at = SP_FIBER_CAP_AT, total = at + 16 + cap_size;
+  unsigned fr = sp_rw_hint_for(body);
+  size_t at = SP_FIBER_CAP_AT, frames_at = SP_RW_ALIGN(at + 8 + cap_size), total = frames_at + fr;
   sp_Fiber *f = (sp_Fiber *)sp_gc_alloc(total, sp_Fiber_sl_fin, sp_Fiber_scan);
-  memset(f, 0, total);
+  memset(f, 0, frames_at);
+  sp_sfiber_frames_in(f, frames_at, fr);
   f->uid = SP_ATOMIC_ADD_FETCH(&sp_fiber_uid_next, 1, __ATOMIC_RELAXED);
   f->stackless = 1;
   sp_sl_land_hook = sp_sfiber_land;
@@ -1854,8 +1878,8 @@ sp_Fiber *sp_Fiber_new_stackless_cap(void (*body)(sp_Fiber *), size_t cap_size, 
   f->pass_argc = -1;
   f->owner = sp_thread_owner_id();
   memcpy((char *)f + at, &scan_in, sizeof scan_in);
-  f->user_data = (char *)f + at + 16;
-  f->sl_capin = 1;
+  f->user_data = (char *)f + at + 8;
+  f->sl_capin |= SP_SL_CAPS_IN;
   sp_fiber_install_gc_hook();
   return f;
 }
@@ -1884,7 +1908,7 @@ static void sp_sfiber_land(int landing) {
     sp_Fiber *f = r->f;
     sp_sfiber_cur = r->prev_sf; sp_sfiber_owner = r->prev_owner;
     f->resumer = NULL; f->state = 3; f->sl_len = 0;
-    free(f->sl_frames); f->sl_frames = NULL; f->sl_cap = 0;
+    sp_sfiber_frames_free(f);
     sp_rw = SP_RW_NORMAL;
     sp_sl_top = r->h.prev;
   }
@@ -1918,6 +1942,6 @@ static sp_RbVal sp_sfiber_resume(sp_Fiber *f, sp_RbVal val) {
   }
   if (sp_rw == SP_RW_REWIND) { fprintf(stderr, "spinel: stackless fiber: the body returned without reaching its park point\n"); abort(); }
   f->state = 3; f->sl_len = 0;
-  free(f->sl_frames); f->sl_frames = NULL; f->sl_cap = 0;
+  sp_sfiber_frames_free(f);
   return f->yielded_value;
 }
