@@ -94,6 +94,43 @@ SPINEL_ID_NOW := $(shell { git -C $(SPINEL) ls-tree HEAD | awk '$$4 != "$(notdir
 endif
 CC ?= cc
 BUILD = build
+# Windows, in MSYS2's UCRT64 (MinGW-w64 gcc against the UCRT), as spinel's
+# win32.mk builds there. Every compile sees lib/win32 of spinel, the POSIX
+# layer over Win32, ahead of MinGW's own headers, with win32.mk's defines
+# and code model (PLATFORM_FLAGS there), and every link the import
+# libraries of the layer and the stub archives of -lc and its kin. make
+# runs under MSYS2 and names paths as it does (/d/a/...), and the compiler
+# that make runs takes those; the binary and the compiler it runs for an
+# ffi_source do not, so the paths that go into the binary and into
+# kit.conf are Windows' own (D:/a/...): fx_native.
+ifeq ($(OS),Windows_NT)
+ifeq ($(origin CC),default)
+CC = gcc
+endif
+FX_EXE = .exe
+FX_PLATFORM_CFLAGS = -I$(SPINEL)/lib/win32 -D_FILE_OFFSET_BITS=64 -DWIN32_LEAN_AND_MEAN \
+         -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -mcmodel=small
+# The link is static, as spinel links a program there: under the small
+# code model a reference to the data of a DLL (libffi's ffi_type_sint32)
+# has 32 bits, and the loader cannot reach the DLL with them ("32 bit
+# pseudo relocation out of range"). libcrypto.a calls into winsock, CNG,
+# GDI and the certificate store (lib/win32/overlay of the openssl
+# package). An 8 MB main-thread stack, as Linux gives one (Windows'
+# default is 1 MB).
+FX_PLATFORM_LIBS = -static -L$(SPINEL)/lib/win32 -lws2_32 -lbcrypt -lgdi32 -lcrypt32 -lwinpthread \
+         -Wl,--stack,8388608
+# The directories whose paths go into the binary, each with its Windows
+# name: spinel and the directory of Fluxpinel (only the outer one, when one
+# is in the other: a Windows name can hold the MSYS2 one, as C:/msys64/home/a
+# holds /home/a), and PREFIX.
+FX_NATIVE_DIRS := $(if $(filter $(CURDIR)/%,$(SPINEL)),,$(SPINEL)) $(if $(filter $(SPINEL)/%,$(CURDIR)),,$(CURDIR)) $(PREFIX)
+FX_NATIVE_PAIRS := $(foreach d,$(FX_NATIVE_DIRS),$(d)|$(shell cygpath -m '$(d)'))
+fx_native_fold = $(if $(2),$(call fx_native_fold,$(subst $(firstword $(subst |, ,$(firstword $(2)))),$(lastword $(subst |, ,$(firstword $(2)))),$(1)),$(wordlist 2,$(words $(2)),$(2))),$(1))
+fx_native = $(call fx_native_fold,$(1),$(FX_NATIVE_PAIRS))
+FX_KIT_NATIVE = | sed $(foreach p,$(FX_NATIVE_PAIRS),-e 's|$(firstword $(subst |, ,$(p)))|$(lastword $(subst |, ,$(p)))|g')
+else
+fx_native = $(1)
+endif
 # RUBY runs the tools of the build (tools/*.rb). It is the ruby of PATH,
 # or the first stage of a bootstrap build.
 #
@@ -150,7 +187,14 @@ FFI ?= 1
 ifeq ($(FFI),1)
 # -rdynamic: an ffi_func with no ffi_lib can name a function of the runtime
 # (sp_net_shell_capture), which dlsym finds only in the dynamic symbols
+ifeq ($(OS),Windows_NT)
+# Windows has no libdl (dlopen is lib/win32's, over LoadLibrary) and no
+# -rdynamic: the binary exports its symbols, which dlsym of lib/win32
+# finds with GetProcAddress
+FFI_LIBS = -lffi -Wl,--export-all-symbols
+else
 FFI_LIBS = -lffi -ldl -rdynamic
+endif
 # the objects of the packages and the runtime functions that their
 # native_func bindings name (tools/native_link.rb)
 NATIVE_FLAGS = $(BUILD)/native.flags
@@ -211,7 +255,7 @@ EMBED_INC =
 # (copied, or unpacked from an archive on another machine) reads them from
 # the tree it is in (fx_relocated, src/load.c).
 ifneq ($(filter $(SPINEL)/%,$(CURDIR)),)
-LIB_DIR_FLAGS += -DFX_ROOT='"$(SPINEL)"' -DFX_ROOT_EXE='"$(patsubst $(SPINEL)/%,%,$(CURDIR))/$(BUILD)/fluxpinel"'
+LIB_DIR_FLAGS += -DFX_ROOT='"$(SPINEL)"' -DFX_ROOT_EXE='"$(patsubst $(SPINEL)/%,%,$(CURDIR))/$(BUILD)/fluxpinel$(FX_EXE)"'
 endif
 endif
 # The build kit: the files that `xpin build` needs to make a binary of the
@@ -244,7 +288,7 @@ KIT_PACKAGES = $(KIT_SPINEL)/packages
 KIT_BUILTINS = $(KIT_SPINEL)/builtins
 # The runtime of spinel holds a String as its handle (SP_ONE_STRING).
 BASE_CFLAGS = -O2 -g -std=gnu11 -ffp-contract=off -DSP_ONE_STRING $(RT_CFLAGS) \
-         $(LIB_DIR_FLAGS) -DFX_FFI=$(FFI) \
+         $(call fx_native,$(LIB_DIR_FLAGS)) -DFX_FFI=$(FFI) \
          -DFX_VERSION='"$(FX_VERSION)"' -DFX_SPINEL_REV='"$(FX_SPINEL_REV)"' $(FX_ENGINE_FLAGS) $(FX_HOOK_LIB) $(FX_EXT_KW) \
          -Isrc -I$(BUILD) -I$(SPINEL)/lib -I$(SPINEL)/lib/regexp -I$(SPINEL)/vendor/prism/include
 CFLAGS = $(BASE_CFLAGS) -DSP_INT_OVERFLOW_MODE_$(INT_OVERFLOW)
@@ -282,6 +326,9 @@ export LIBRARY_PATH := $(subst $(space),:,$(addsuffix /lib,$(BREW_PREFIXES)))$(i
 KIT_CPATH = $(CPATH)
 KIT_LIBRARY_PATH = $(LIBRARY_PATH)
 endif
+else ifeq ($(OS),Windows_NT)
+# crypt(3) is lib/win32's, in the runtime archive
+CRYPT_LIBS =
 else
 CRYPT_LIBS = -lcrypt
 endif
@@ -292,6 +339,10 @@ endif
 PRISM_DIR = $(SPINEL)/vendor/prism
 PRISM_LIB = $(BUILD)/libprism.a
 LIBS = $(RT_ARCHIVE) $(PRISM_LIB) -lm $(CRYPT_LIBS) $(RT_LIBS) $(FFI_LIBS)
+ifeq ($(OS),Windows_NT)
+BASE_CFLAGS += $(FX_PLATFORM_CFLAGS)
+LIBS += $(FX_PLATFORM_LIBS)
+endif
 
 # LINK_STATIC=DIR links the libraries of DIR that the binary would load as
 # shared ones -- libffi.a, libssl.a, libcrypto.a, libcrypt.a, whichever DIR
@@ -320,6 +371,13 @@ ifneq ($(HOST_OS),Darwin)
 FX_STATIC_LDFLAGS = -Wl,--exclude-libs,$(subst $(fx_space),:,$(patsubst %,lib%.a,$(FX_STATIC_NAMES)))
 endif
 FX_LINK_LIBS = $(call fx_static,$(LIBS)) $(if $(filter Linux,$(HOST_OS)),-ldl -lpthread)
+else ifeq ($(OS),Windows_NT)
+# Windows links them statically (FX_PLATFORM_LIBS): an ffi_lib of one that
+# the system does not have is not an error
+FX_STATIC_CFLAGS = -DFX_LINKED_LIBS='" ffi ssl crypto "'
+FX_STATIC_SED = cat
+FX_STATIC_LDFLAGS =
+FX_LINK_LIBS = $(LIBS)
 else
 FX_STATIC_CFLAGS =
 FX_STATIC_SED = cat
@@ -380,7 +438,7 @@ $(BUILD)/kit.conf: FORCE
 	   printf 'irb_libs=%s\n' '$(KIT_IRB_LIBS)'; \
 	   printf 'overflow=%s\n' '$(KIT_OVERFLOW)'; \
 	   printf 'cpath=%s\n' '$(KIT_CPATH)'; \
-	   printf 'library_path=%s\n' '$(KIT_LIBRARY_PATH)'; } > $$t \
+	   printf 'library_path=%s\n' '$(KIT_LIBRARY_PATH)'; } $(FX_KIT_NATIVE) > $$t \
 	  && { cmp -s $$t $@ && rm -f $$t || mv -f $$t $@; } \
 	  || { rm -f $$t; exit 1; }
 
@@ -390,8 +448,14 @@ $(BUILD)/kit.conf: FORCE
 ensure-kit:
 	@if [ ! -f $(BUILD)/kit.conf ]; then $(MAKE) --no-print-directory $(BUILD)/kit.conf; fi
 
+# Windows: copies, ruby.exe and its kin (a symbolic link there takes a
+# privilege that a build does not have)
 $(NAMES): $(BUILD)/fluxpinel
+ifeq ($(OS),Windows_NT)
+	cp -f $(BUILD)/fluxpinel.exe $@.exe
+else
 	ln -sf fluxpinel $@
+endif
 
 # The generator includes the table and the traits of the spinel source, so
 # a change there regenerates the wrappers.

@@ -56,8 +56,10 @@ File.readlines(list, chomp: true).each do |line|
     abort "fetch_libs: #{name}-#{version}.gem has the SHA-256 #{got}, not #{sha}" unless got == sha
     data = File.join(tmp, "data")
     FileUtils.mkdir_p(data)
-    sh("tar", "-xf", gem, "-C", tmp, "data.tar.gz")
-    sh("tar", "-xzf", File.join(tmp, "data.tar.gz"), "-C", data)
+    # tar runs in tmp, on relative names: MSYS2's GNU tar reads "D:/..." (a
+    # Windows Ruby's temporary directory) as host D's remote archive.
+    sh("tar", "-xf", File.basename(gem), "data.tar.gz", chdir: tmp)
+    sh("tar", "-xzf", "data.tar.gz", "-C", "data", chdir: tmp)
     abort "fetch_libs: #{name}-#{version}.gem has no lib directory" unless File.directory?(File.join(data, "lib"))
     install(data, dir, stamp)
   end

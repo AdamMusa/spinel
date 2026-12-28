@@ -6,7 +6,8 @@
 # IRB, Reline, rdoc, did_you_mean and the Ruby library of prism are pure
 # Ruby. `make libs` puts them in LIBS (deps/libs), at the versions of
 # IRB_LIBS (tools/fetch_libs.rb). FX_GEM_DIRS holds LIBS/NAME/lib of each
-# NAME, joined by ":", and every program has them at the end of $LOAD_PATH
+# NAME, joined by ":" (";" on Windows, where a path has a drive's colon),
+# and every program has them at the end of $LOAD_PATH
 # (src/main.c), so that `require "reline"` works with no RUBYLIB. No
 # directory is one of CRuby.
 #
@@ -18,8 +19,9 @@
 
 libs, *names = ARGV
 abort "usage: ruby tools/gem_dirs.rb LIBS NAME..." if names.empty?
+sep = RUBY_PLATFORM.match?(/mingw|mswin/) ? ";" : ":"
 
-first = ENV.fetch("GEM_DIRS_FIRST", "").split(":").reject(&:empty?)
+first = ENV.fetch("GEM_DIRS_FIRST", "").split(sep).reject(&:empty?)
 as = ENV.fetch("GEM_DIRS_AS", "")
 found, missing = names.partition { |name| Dir.exist?(File.join(libs, name, "lib")) }
 unless missing.empty?
@@ -28,4 +30,4 @@ end
 dirs = found.map { |name| File.join(as.empty? ? libs : as, name, "lib") }
 
 puts "/* the lib directories of the libraries of --irb (tools/gem_dirs.rb) */"
-puts "#define FX_GEM_DIRS #{(first + dirs).join(':').inspect}" unless dirs.empty?
+puts "#define FX_GEM_DIRS #{(first + dirs).join(sep).inspect}" unless dirs.empty?

@@ -45,6 +45,11 @@
 #endif
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#endif
 
 typedef enum {
   FX_FT_INT, FX_FT_UINT32, FX_FT_INT32, FX_FT_UINT16, FX_FT_INT16, FX_FT_UINT8, FX_FT_INT8,
@@ -109,8 +114,10 @@ static ffi_type *fx_ffi_ctype(FxFfiType t) {
   case FX_FT_UINT16: return &ffi_type_uint16;
   case FX_FT_INT8: return &ffi_type_sint8;
   case FX_FT_UINT8: return &ffi_type_uint8;
-  case FX_FT_LONG: return &ffi_type_slong;
-  case FX_FT_SIZE_T: return &ffi_type_ulong;
+  /* "long" and "size_t" are as wide as the word (sp_int), as Spinel
+     compiles them: 64 bits on Windows too, where C's long is 32 */
+  case FX_FT_LONG: return sizeof(intptr_t) == 8 ? &ffi_type_sint64 : &ffi_type_sint32;
+  case FX_FT_SIZE_T: return sizeof(size_t) == 8 ? &ffi_type_uint64 : &ffi_type_uint32;
   case FX_FT_INT64: return &ffi_type_sint64;
   case FX_FT_UINT64: return &ffi_type_uint64;
   case FX_FT_FLOAT: return &ffi_type_float;
@@ -213,10 +220,25 @@ static void *fx_ptr_arg(sp_RbVal v) {
    OpenSSL is. The other names look there too, after the search of the
    system, since dlopen does not search /opt/homebrew/lib. */
 static void fx_ffi_open(const char *lib) {
-  if (strchr(lib, '/') || strstr(lib, ".so") || strstr(lib, ".dylib")) {
+#ifdef _WIN32
+  int is_path = strchr(lib, '/') || strchr(lib, '\\') || strstr(lib, ".dll");
+#else
+  int is_path = strchr(lib, '/') || strstr(lib, ".so") || strstr(lib, ".dylib");
+#endif
+  if (is_path) {
     if (dlopen(lib, RTLD_NOW | RTLD_GLOBAL)) return;
   } else {
-#ifdef __APPLE__
+#ifdef _WIN32
+    /* Windows: libname.dll, name.dll, or MinGW's versioned one
+       (libsqlite3-0.dll, libcrypto-3-x64.dll), searched for as LoadLibrary
+       searches: the directory of the binary, the system's, then PATH */
+    if (dlopen(sp_sprintf("lib%s.dll", lib), RTLD_NOW | RTLD_GLOBAL)) return;
+    if (dlopen(sp_sprintf("%s.dll", lib), RTLD_NOW | RTLD_GLOBAL)) return;
+    for (int v = 0; v <= 9; v++) {
+      if (dlopen(sp_sprintf("lib%s-%d.dll", lib, v), RTLD_NOW | RTLD_GLOBAL)) return;
+      if (dlopen(sp_sprintf("lib%s-%d-x64.dll", lib, v), RTLD_NOW | RTLD_GLOBAL)) return;
+    }
+#elif defined(__APPLE__)
     static const char *const dirs[] = { "/opt/homebrew/lib/", "/usr/local/lib/", "/opt/homebrew/opt/openssl@3/lib/",
                                         "/usr/local/opt/openssl@3/lib/" };
     int guarded = !strcmp(lib, "crypto") || !strcmp(lib, "ssl");
@@ -269,7 +291,13 @@ static void fx_ffi_open(const char *lib) {
      does not see a static function of an earlier one.
    - A binary with no kit (an executable of xpin build on another
      machine) or with no C compiler does not compile: the call raises
-     NotImplementedError, and the message tells why. */
+     NotImplementedError, and the message tells why.
+   - On Windows the object is a DLL, which LoadLibrary opens (through
+     dlopen of lib/win32 of spinel). A DLL leaves no symbol undefined, so
+     it reaches sp_ffi_bin_len through a function of the binary whose
+     address Fluxpinel stores in the DLL once it is open
+     (fx_ffi_bin_len_at), and a fragment cannot call a function of the
+     runtime. The compiler runs with no shell (fx_ffi_spawn_words). */
 typedef struct FxFfiSource {
   char *mod;
   char *src;
@@ -412,6 +440,73 @@ static uint64_t fx_fnv64(uint64_t h, const char *s) {
   return (h ^ 0xff) * 1099511628211ULL;   /* the end of each part */
 }
 
+#ifdef _WIN32
+#define FX_SO_EXT ".dll"
+/* the binary's sp_ffi_bin_len, for a DLL of ffi_source fragments */
+static int *fx_ffi_bin_len_ptr(void) { return &sp_ffi_bin_len; }
+
+static void fx_buf_addc(FxBuf *b, char ch) {
+  char c[2] = { ch, 0 };
+  fx_buf_add(b, c);
+}
+
+/* Runs the command line cmd with its output and errors in the file log,
+   and answers its wait status, or -1. The shell of the system is cmd.exe,
+   which knows neither the single quotes of the kit's flags nor
+   fx_buf_add_quoted's, so the line is split into words here as /bin/sh
+   splits it (single and double quotes, backslashes; no expansion), and
+   the first word is spawned as a program found on PATH. */
+static int fx_ffi_spawn_words(const char *cmd, const char *log) {
+  char **argv = NULL;
+  size_t n = 0, cap = 0;
+  const char *p = cmd;
+  for (;;) {
+    while (*p == ' ' || *p == '\t' || *p == '\n') p++;
+    if (!*p) break;
+    FxBuf w = { 0 };
+    fx_buf_add(&w, "");
+    while (*p && *p != ' ' && *p != '\t' && *p != '\n') {
+      if (*p == '\'') {
+        for (p++; *p && *p != '\''; p++) fx_buf_addc(&w, *p);
+        if (*p) p++;
+      } else if (*p == '"') {
+        for (p++; *p && *p != '"'; p++) {
+          if (*p == '\\' && (p[1] == '"' || p[1] == '\\' || p[1] == '$' || p[1] == '`')) p++;
+          fx_buf_addc(&w, *p);
+        }
+        if (*p) p++;
+      } else if (*p == '\\' && p[1]) {
+        fx_buf_addc(&w, p[1]);
+        p += 2;
+      } else {
+        fx_buf_addc(&w, *p++);
+      }
+    }
+    if (n + 2 > cap) {
+      cap = cap ? cap * 2 : 64;
+      argv = realloc(argv, cap * sizeof *argv);
+    }
+    argv[n++] = w.p;
+  }
+  if (!n) return -1;
+  argv[n] = NULL;
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_addopen(&fa, 1, log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  posix_spawn_file_actions_adddup2(&fa, 1, 2);
+  pid_t pid;
+  int st = -1;
+  fflush(NULL);
+  if (posix_spawnp(&pid, argv[0], &fa, NULL, argv, NULL) == 0 && waitpid(pid, &st, 0) < 0) st = -1;
+  posix_spawn_file_actions_destroy(&fa);
+  for (size_t i = 0; i < n; i++) free(argv[i]);
+  free(argv);
+  return st;
+}
+#else
+#define FX_SO_EXT ".so"
+#endif
+
 /* Compiles the fragments that wait and opens the object. Answers 1 when
    an object opened. */
 static int fx_ffi_sources_build(void) {
@@ -430,7 +525,13 @@ static int fx_ffi_sources_build(void) {
   fx_buf_add(&text, "/* the ffi_source fragments of a program of Fluxpinel */\n"
                     "#include <stddef.h>\n#include <stdint.h>\n#include <stdbool.h>\n"
                     "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <time.h>\n"
-                    "#include \"sp_types.h\"\nextern SP_TLS int sp_ffi_bin_len;\n");
+                    "#include \"sp_types.h\"\n"
+#ifdef _WIN32
+                    "int *(*fx_ffi_bin_len_at)(void);\n#define sp_ffi_bin_len (*fx_ffi_bin_len_at())\n"
+#else
+                    "extern SP_TLS int sp_ffi_bin_len;\n"
+#endif
+                    );
   for (FxFfiSource *s = fx_ffi_sources; s; s = s->next) {
     fx_buf_add(&text, "\n/* ffi_source: ");
     fx_buf_add(&text, s->mod);
@@ -444,8 +545,14 @@ static int fx_ffi_sources_build(void) {
     fx_buf_add(&flags, " ");
     fx_buf_add(&flags, fx_ffi_cflags);
   }
+#ifdef _WIN32
+  /* a DLL that exports each of its functions, also when a fragment marks
+     one __declspec(dllexport) */
+  fx_buf_add(&flags, " -shared -Wl,--export-all-symbols");
+#else
   /* PIC and a TLS model that a loaded object may use */
   fx_buf_add(&flags, " -fPIC -shared -ftls-model=global-dynamic");
+#endif
 #ifdef __APPLE__
   fx_buf_add(&flags, " -undefined dynamic_lookup");
 #endif
@@ -460,10 +567,10 @@ static int fx_ffi_sources_build(void) {
   char *dir = fx_ffi_source_dir();
   if (dir) {
     char *base = strdup(sp_sprintf("%s/%016llx", dir, (unsigned long long)h));
-    char *so = strdup(sp_sprintf("%s.so", base));
+    char *so = strdup(sp_sprintf("%s" FX_SO_EXT, base));
     if (access(so, R_OK)) {
       char *c = strdup(sp_sprintf("%s.%d.c", base, (int)getpid()));
-      char *tmp = strdup(sp_sprintf("%s.%d.so", base, (int)getpid()));
+      char *tmp = strdup(sp_sprintf("%s.%d" FX_SO_EXT, base, (int)getpid()));
       char *log = strdup(sp_sprintf("%s.log", base));
       FILE *f = fopen(c, "w");
       if (f) {
@@ -477,10 +584,14 @@ static int fx_ffi_sources_build(void) {
         fx_buf_add_quoted(&cmd, tmp);
         fx_buf_add(&cmd, " ");
         fx_buf_add_quoted(&cmd, c);
+#ifdef _WIN32
+        int st = fx_ffi_spawn_words(cmd.p, log);
+#else
         fx_buf_add(&cmd, " > ");
         fx_buf_add_quoted(&cmd, log);
         fx_buf_add(&cmd, " 2>&1");
         int st = system(cmd.p);
+#endif
         free(cmd.p);
         if (st == 0 && rename(tmp, so) == 0) unlink(log);
         else {
@@ -494,8 +605,16 @@ static int fx_ffi_sources_build(void) {
       free(c), free(tmp), free(log);
     }
     if (!access(so, R_OK)) {
-      if (dlopen(so, RTLD_NOW | RTLD_GLOBAL)) ok = 1;
-      else fx_ffi_source_fail(strdup(sp_sprintf("could not open %s: %s", so, dlerror())));
+      void *h = dlopen(so, RTLD_NOW | RTLD_GLOBAL);
+      if (h) {
+        ok = 1;
+#ifdef _WIN32
+        int *(**at)(void) = (int *(**)(void))dlsym(h, "fx_ffi_bin_len_at");
+        if (at) *at = fx_ffi_bin_len_ptr;
+#endif
+      } else {
+        fx_ffi_source_fail(strdup(sp_sprintf("could not open %s: %s", so, dlerror())));
+      }
     }
     free(base), free(so), free(dir);
   }
@@ -820,8 +939,8 @@ typedef union {
   uint32_t u32;
   int64_t i64;
   uint64_t u64;
-  long l;
-  unsigned long ul;
+  intptr_t l;
+  size_t ul;
   float f;
   double d;
   const void *p;
@@ -845,8 +964,8 @@ static void fx_ffi_arg(FxFfiType t, sp_RbVal v, FxFfiSlot *s, void **heap) {
   case FX_FT_UINT16: s->u16 = (uint16_t)fx_ffi_int(v); break;
   case FX_FT_INT8: s->i8 = (int8_t)fx_ffi_int(v); break;
   case FX_FT_UINT8: s->u8 = (uint8_t)fx_ffi_int(v); break;
-  case FX_FT_LONG: s->l = (long)fx_ffi_int(v); break;
-  case FX_FT_SIZE_T: s->ul = (unsigned long)fx_ffi_int(v); break;
+  case FX_FT_LONG: s->l = (intptr_t)fx_ffi_int(v); break;
+  case FX_FT_SIZE_T: s->ul = (size_t)fx_ffi_int(v); break;
   case FX_FT_INT64: s->i64 = fx_ffi_int(v); break;
   case FX_FT_UINT64: s->u64 = (uint64_t)fx_ffi_int(v); break;
   case FX_FT_BOOL: s->i32 = sp_poly_truthy(v) ? 1 : 0; break;
@@ -942,8 +1061,8 @@ static sp_RbVal fx_ffi_c_value(FxFfiType t, const void *p) {
   case FX_FT_INT8: return sp_box_int(*(const int8_t *)p);
   case FX_FT_UINT8: return sp_box_int(*(const uint8_t *)p);
   case FX_FT_BOOL: return sp_box_bool(*(const int32_t *)p != 0);
-  case FX_FT_LONG: return sp_box_int(*(const long *)p);
-  case FX_FT_SIZE_T: return sp_box_int((sp_int) * (const unsigned long *)p);
+  case FX_FT_LONG: return sp_box_int(*(const intptr_t *)p);
+  case FX_FT_SIZE_T: return sp_box_int((sp_int) * (const size_t *)p);
   case FX_FT_INT64: return sp_box_int(*(const int64_t *)p);
   case FX_FT_UINT64: return sp_box_int((sp_int) * (const uint64_t *)p);
   case FX_FT_FLOAT: return sp_box_float(*(const float *)p);

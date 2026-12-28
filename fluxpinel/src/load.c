@@ -932,7 +932,7 @@ static sp_RbVal fx_require(const pm_node_t *n, const char *arg, int rel) {
   SP_GC_ROOT_STR(file);
   SP_GC_ROOT_STR(shown);
   /* an absolute path names the file itself */
-  if (rel && arg[0] != '/') {
+  if (rel && !fx_path_abs(arg)) {
     /* an eval with no file has no directory, as in CRuby */
     if (fx_source_is_eval(fx_source_of(n))) sp_raise_cls("LoadError", "cannot infer basepath");
     char *dir = fx_dirname(fx_source_of(n)->real);
@@ -961,7 +961,7 @@ static sp_RbVal fx_require(const pm_node_t *n, const char *arg, int rel) {
   /* the path that $LOADED_FEATURES lists: a relative path from the real
      path of the working directory, a link in it kept */
   char *feature = NULL;
-  if (file[0] == '/') feature = strdup(file);
+  if (fx_path_abs(file)) feature = strdup(file);
   else {
     char *cwd = realpath(".", NULL);
     if (cwd) feature = strdup(fx_path_clean(sp_sprintf("%s/%s", cwd, file)));
@@ -1043,7 +1043,8 @@ static int fx_gem_version_cmp(const char *a, const char *b) {
   return 0;
 }
 
-/* The directories of the gems of RubyGems, as a list ("a:b"). GEM_HOME
+/* The directories of the gems of RubyGems, as a list ("a:b", "a;b" on
+   Windows: FX_PATH_SEP). GEM_HOME
    and GEM_PATH name them. With neither, the ruby of PATH tells its own,
    once: a program that runs under that ruby then finds the same gems
    here. With no such ruby the list is empty. */
@@ -1054,12 +1055,17 @@ static const char *fx_gem_roots(void) {
   if ((home && *home) || (path && *path)) {
     size_t n = (home ? strlen(home) : 0) + (path ? strlen(path) : 0) + 2;
     roots = malloc(n);
-    snprintf(roots, n, "%s:%s", home ? home : "", path ? path : "");
+    snprintf(roots, n, "%s" FX_PATH_SEP_S "%s", home ? home : "", path ? path : "");
     return roots;
   }
   char buf[4096];
   size_t n = 0;
+#ifdef _WIN32
+  /* the shim's popen runs cmd.exe, which knows no single quotes */
+  FILE *p = popen("ruby -e \"print Gem.path.join(';')\" 2>/dev/null", "r");
+#else
   FILE *p = popen("ruby -e 'print Gem.path.join(\":\")' 2>/dev/null", "r");
+#endif
   if (p) {
     n = fread(buf, 1, sizeof buf - 1, p);
     if (pclose(p)) n = 0;
@@ -1079,12 +1085,12 @@ static const char *fx_gem_lib_find(const char *name) {
   (void)name;
   return NULL;
 #else
-  if (!fx_gems || name[0] == '/' || name[0] == '.') return NULL;
+  if (!fx_gems || fx_path_abs(name) || name[0] == '.') return NULL;
   size_t nl = strlen(name);
   int rb = nl > 3 && !strcmp(name + nl - 3, ".rb");
   char best[PATH_MAX] = "", base[NAME_MAX + 1] = "", file[PATH_MAX];
   for (const char *r = fx_gem_roots(); *r;) {
-    size_t n = strcspn(r, ":");
+    size_t n = strcspn(r, FX_PATH_SEP_S);
     char gems[PATH_MAX];
     DIR *d = n && (size_t)snprintf(gems, sizeof gems, "%.*s/gems", (int)n, r) < sizeof gems ? opendir(gems) : NULL;
     for (struct dirent *e; d && (e = readdir(d));) {
@@ -1253,7 +1259,7 @@ static sp_RbVal fx_require_lib(const char *name) {
    other name is found as require finds it, in $LOAD_PATH. */
 static int fx_autoload_provided(const char *path) {
   sp_StrArray *feats = sp_get_loaded_features();
-  if (path[0] == '/' || !strncmp(path, "./", 2) || !strncmp(path, "../", 3)) {
+  if (fx_path_abs(path) || !strncmp(path, "./", 2) || !strncmp(path, "../", 3)) {
     size_t n = strlen(path);
     const char *file = n > 3 && !strcmp(path + n - 3, ".rb") ? path : sp_sprintf("%s.rb", path);
     SP_GC_ROOT_STR(file);
@@ -1365,7 +1371,7 @@ static int fx_load_call(const pm_node_t *n, sp_RbVal self, int on_kernel, const 
     sp_raise_cls("TypeError", sp_sprintf("no implicit conversion of %s into String",
                                          argv[0].tag == SP_TAG_NIL ? "nil" : sp_poly_class_name(argv[0])));
   const char *arg = sp_poly_recv_s(argv[0], name);
-  if (!rel && !(arg[0] == '/' || !strncmp(arg, "./", 2) || !strncmp(arg, "../", 3)))
+  if (!rel && !(fx_path_abs(arg) || !strncmp(arg, "./", 2) || !strncmp(arg, "../", 3)))
     *out = fx_require_lib(arg);
   else
     *out = fx_require(n, arg, rel);
@@ -1374,7 +1380,7 @@ static int fx_load_call(const pm_node_t *n, sp_RbVal self, int on_kernel, const 
 
 /* -r lib of the command line: require "lib" before the main program. */
 static void fx_require_option(const char *lib) {
-  if (lib[0] == '/' || !strncmp(lib, "./", 2) || !strncmp(lib, "../", 3)) fx_require(NULL, lib, 0);
+  if (fx_path_abs(lib) || !strncmp(lib, "./", 2) || !strncmp(lib, "../", 3)) fx_require(NULL, lib, 0);
   else fx_require_lib(lib);
 }
 

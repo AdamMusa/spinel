@@ -14,7 +14,13 @@ static const FfiSpecInfo FFI_SPECS[] = {
   { "uint8",       TY_INT,         "uint8_t"         },
   { "int8",        TY_INT,         "int8_t"          },
   { "size_t",      TY_INT,         "size_t"          },
+  /* the word, as sp_int is: C's long, except on Windows, where long is 32
+     bits beside a 64-bit word (LLP64) */
+#ifdef _WIN32
+  { "long",        TY_INT,         "long long"       },
+#else
   { "long",        TY_INT,         "long"            },
+#endif
   { "int64",       TY_INT,         "int64_t",        FFI_I64 },
   { "float",       TY_FLOAT,       "float"           },
   { "double",      TY_FLOAT,       "double"          },
@@ -42,7 +48,11 @@ static const FfiSpecInfo FFI_SPECS[] = {
   { "short",       TY_INT,         "int16_t"         },
   { "ushort",      TY_INT,         "uint16_t"        },
   { "uint",        TY_INT,         "uint32_t"        },
+#ifdef _WIN32
+  { "ulong",       TY_INT,         "unsigned long long" },
+#else
   { "ulong",       TY_INT,         "unsigned long"   },
+#endif
   { "long_long",   TY_INT,         "int64_t",        FFI_I64 },
   { "ulong_long",  TY_INT,         "uint64_t",       FFI_U64 },
   { "uint64",      TY_INT,         "uint64_t",       FFI_U64 },

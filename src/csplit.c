@@ -2028,6 +2028,16 @@ static int cs_closure_index(Split *S, int npg) {
   if (S->opts->shared_header) return 0;
   for (int k = 0; k < S->npc; k++) if (!cs_piece_plain(S, &S->pc[k])) return 0;
   const char *t = S->t;
+  /* the C library's typedef names, which the program's own C (an
+     ffi_source) takes from <stdint.h> and the like rather than from the
+     runtime region: `intptr_t f(intptr_t x)` declares f and x, not
+     intptr_t */
+  static const char *const libc_types[] = {
+    "intptr_t", "uintptr_t", "ptrdiff_t", "size_t", "ssize_t", "off_t", "pid_t", "time_t",
+    "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t"
+  };
+  for (size_t k = 0; k < sizeof libc_types / sizeof libc_types[0]; k++)
+    cs_nm_set(S, &S->ktype, libc_types[k], strlen(libc_types[k]), 1);
   /* the runtime region's typedef names */
   for (int k = 0; k < S->nit; k++) {
     const Item *x = &S->it[k];

@@ -109,14 +109,15 @@ static const char fx_irb_src[] =
     "require \"fluxpinel/irb_script_lines\"\n"
     "IRB.start(File.expand_path(\"../exe/irb\", $LOAD_PATH.find { |d| File.exist?(File.join(d, \"irb.rb\")) }))\n";
 
-/* Puts the directories of a list such as RUBYLIB ("a:b") in $LOAD_PATH at
-   index at, or at its end when at is -1, as they are: ruby does not expand
-   the directories of RUBYLIB. An empty entry is skipped. */
+/* Puts the directories of a list such as RUBYLIB ("a:b", "a;b" on
+   Windows) in $LOAD_PATH at index at, or at its end when at is -1, as they
+   are: ruby does not expand the directories of RUBYLIB. An empty entry is
+   skipped. */
 static void fx_load_path_add(const char *list, int at) {
   if (!list) return;
   sp_StrArray *lp = sp_get_load_path();
   for (const char *p = list; *p;) {
-    const char *end = strchr(p, ':');
+    const char *end = strchr(p, FX_PATH_SEP);
     size_t n = end ? (size_t)(end - p) : strlen(p);
     if (n) {
       const char *dir = sp_str_dup(sp_sprintf("%.*s", (int)n, p));
@@ -379,7 +380,7 @@ static char *fx_read_stream(FILE *fp, size_t *len) {
 static const char *fx_opt_dir(const char *dir) {
   const char *home = getenv("HOME");
   if (home && dir[0] == '~' && (!dir[1] || dir[1] == '/')) return fx_path_clean(sp_sprintf("%s%s", home, dir + 1));
-  if (dir[0] == '/') return fx_path_clean(dir);
+  if (fx_path_abs(dir)) return fx_path_clean(dir);
   char *cwd = getcwd(NULL, 0);
   const char *abs = fx_path_clean(sp_sprintf("%s/%s", cwd ? cwd : ".", dir));
   free(cwd);
