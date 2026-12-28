@@ -1756,6 +1756,7 @@ static int ph_plain(const NodeTable *nt, int n) {
     default: return 0;
   }
 }
+static int pi_call(Compiler *c, NodeTable *nt, int recv, const char *name, int arg, int like);
 static ANameHash *ph_names_cur;   /* (the names of desugar_park_hoist's run, for ph_branch_write) */
 static int ph_stmts(Compiler *c, NodeTable *nt, ANameHash *names, int st, int blk);
 /* a call's operands in the order Ruby evaluates them: its receiver, its arguments, a keyword hash's values (a plain
@@ -2107,6 +2108,75 @@ static int ph_ensure_out(Compiler *c, NodeTable *nt, ANameHash *names, int bg, i
   (*out)[(*nout)++] = rr;
   return 1;
 }
+/* a closure in n (which could read a local while n runs) */
+static int ph_reaches_closure(const NodeTable *nt, int n, int depth) {
+  if (n < 0 || depth > 400) return 0;
+  NodeKind k = nt_kind(nt, n);
+  if (k == NK_BlockNode || k == NK_LambdaNode || k == NK_DefNode) return 1;
+  int ch;
+  for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); ) if (ph_reaches_closure(nt, ch, depth + 1)) return 1;
+  return 0;
+}
+/* `case v when a, b then X when c then Y else Z end` whose branch may park (and not its subject or conditions):
+   `t = v` ahead of it, the case an if/elsif chain of `a === t || b === t` (a subject-less case: the conditions
+   themselves), its else the last arm. Answers the chain (its value is the case's), the subject's write in *pre. */
+static int ph_case_chain(Compiler *c, NodeTable *nt, ANameHash *names, int cs, int blk, int *pre) {
+  *pre = -1;
+  int subj = nt_ref(nt, cs, "predicate");
+  if (subj >= 0 && ph_reaches(nt, subj, names, 0)) return -1;
+  int wc = 0; const int *ws = nt_arr(nt, cs, "conditions", &wc);
+  if (wc <= 0 || wc > 64) return -1;
+  int whens[64];
+  for (int i = 0; i < wc; i++) {
+    whens[i] = ws[i];
+    if (nt_kind(nt, ws[i]) != NK_WhenNode) return -1;
+    int cc = 0; const int *cv = nt_arr(nt, ws[i], "conditions", &cc);
+    if (cc <= 0) return -1;
+    for (int j = 0; j < cc; j++) if (nt_kind(nt, cv[j]) == NK_SplatNode || ph_reaches(nt, cv[j], names, 0)) return -1;
+  }
+  char tn[64];
+  snprintf(tn, sizeof tn, "__ph_cs_%d", cs);
+  if (subj >= 0) {
+    scope_local_intern(comp_scope_of(c, cs), tn);
+    *pre = ph_lvar(c, nt, 1, tn, subj, cs, blk);
+    if (*pre < 0) return -1;
+  }
+  int next = nt_ref(nt, cs, "else_clause");   /* (the chain built from its end) */
+  for (int i = wc - 1; i >= 0; i--) {
+    int cc = 0; const int *cv = nt_arr(nt, whens[i], "conditions", &cc);
+    int cond = -1;
+    for (int j = cc - 1; j >= 0; j--) {
+      cv = nt_arr(nt, whens[i], "conditions", &cc);
+      int test = subj >= 0 ? pi_call(c, nt, cv[j], "===", ph_lvar(c, nt, 0, tn, -1, cs, blk), cs) : cv[j];
+      if (test < 0) return -1;
+      if (cond < 0) cond = test;
+      else {
+        int base = nt->count, orn = nt_new_node(nt, "OrNode");
+        if (orn < 0) return -1;
+        comp_stamp_nodes_from(c, base, cs);
+        nt_node_set_ref(nt, orn, "left", test); nt_node_set_ref(nt, orn, "right", cond);
+        cond = orn;
+      }
+    }
+    int st = nt_ref(nt, whens[i], "statements");
+    int base = nt->count;
+    if (st < 0) st = ast_stmts(nt, NULL, 0);
+    int ifn = nt_new_node(nt, "IfNode");
+    if (st < 0 || ifn < 0) return -1;
+    comp_stamp_nodes_from(c, base, cs);
+    nt_node_set_ref(nt, ifn, "predicate", cond);
+    nt_node_set_ref(nt, ifn, "statements", st);
+    if (next >= 0) nt_node_set_ref(nt, ifn, "subsequent", next);
+    nt_node_set_int(nt, ifn, "node_line", nt_int(nt, whens[i], "node_line", 0));
+    nt_node_set_int(nt, ifn, "node_file", nt_int(nt, whens[i], "node_file", 0));
+    next = ifn;
+  }
+  /* (the case node holds nothing now: no orphan answers for the arms' parents) */
+  nt_node_set_arr(nt, cs, "conditions", NULL, 0);
+  nt_node_set_ref(nt, cs, "else_clause", -1);
+  nt_node_set_ref(nt, cs, "predicate", -1);
+  return next;
+}
 /* one StatementsNode's park sites, one round: a statement's call that may park has its operands that are not plain
    reads moved into temps ahead of it (a rewind re-issues the call: they must not run again); a statement's call that
    does not park but has an operand that may, the operands up to the last such moved likewise (then a statement of
@@ -2186,6 +2256,38 @@ static int ph_stmts(Compiler *c, NodeTable *nt, ANameHash *names, int st, int bl
       }
       if (done) { changed++; continue; }
     }
+    /* a case whose branch may park: an if/elsif chain (as a statement, or as a written value) */
+    {
+      int cs = sk == NK_CaseNode ? s : (sk == NK_LocalVariableWriteNode && nt_kind(nt, nt_ref(nt, s, "value")) == NK_CaseNode) ? nt_ref(nt, s, "value") : -1;
+      if (cs >= 0 && ph_reaches(nt, cs, names, 0)) {
+        int pre = -1, chain = ph_case_chain(c, nt, names, cs, blk, &pre);
+        if (chain >= 0) {
+          SP_VEC_ENSURE(nb, cnb, nnb + 2, 16);
+          if (pre >= 0) nb[nnb++] = pre;
+          if (cs == s) nb[nnb++] = chain;
+          else { nt_node_set_ref(nt, s, "value", chain); nb[nnb++] = s; }
+          changed++;
+          continue;
+        }
+      }
+    }
+    /* `x += f(...)` (a local's) with f that may park: `t = f(...); x += t` (only a closure could see x in between) */
+    if (sk == NK_LocalVariableOperatorWriteNode && nt_int(nt, s, "depth", 0) == 0) {
+      int ov = nt_ref(nt, s, "value");
+      if (ov >= 0 && !ph_plain(nt, ov) && ph_reaches(nt, ov, names, 0) && !ph_reaches_closure(nt, ov, 0)) {
+        char tname[64];
+        snprintf(tname, sizeof tname, "__ph_ow_%d", s);
+        scope_local_intern(comp_scope_of(c, s), tname);
+        int tw = ph_lvar(c, nt, 1, tname, ov, s, blk), rd = ph_lvar(c, nt, 0, tname, -1, s, blk);
+        if (tw >= 0 && rd >= 0) {
+          nt_node_set_ref(nt, s, "value", rd);
+          SP_VEC_ENSURE(nb, cnb, nnb + 2, 16);
+          nb[nnb++] = tw; nb[nnb++] = s;
+          changed++;
+          continue;
+        }
+      }
+    }
     /* `v = c ? A : B` whose branch may park: `if c then v = A else v = B end` */
     if (sk == NK_LocalVariableWriteNode) {
       int iv = nt_ref(nt, s, "value");
@@ -2262,24 +2364,27 @@ static int ph_walk(Compiler *c, NodeTable *nt, ANameHash *names, int n, int blk,
     for (int round = 0; round < 16; round++) { int d = ph_stmts(c, nt, names, n, blk); changed += d; if (!d) break; }
   return changed;
 }
+static void ph_park_names(NodeTable *nt, ANameHash *names) {
+  for (int round = 0; round < 64; round++) {
+    int grew = 0;
+    NT_FOREACH_KIND(nt, NK_DefNode, d) {
+      const char *dn = nt_str(nt, d, "name");
+      if (!dn || anh_has(names, dn)) continue;
+      if (ph_reaches(nt, nt_ref(nt, d, "body"), names, 0)) { anh_add(names, dn); grew = 1; }
+    }
+    if (!anh_has(names, "call")) {
+      NT_FOREACH_KIND(nt, NK_BlockNode, b) if (ph_reaches(nt, nt_ref(nt, b, "body"), names, 0)) { anh_add(names, "call"); anh_add(names, "__yield__"); grew = 1; break; }
+    }
+    if (!grew) break;
+  }
+}
 int desugar_park_hoist(Compiler *c) {
   if (!g_stackless_fibers) return 0;
   NodeTable *nt = (NodeTable *)c->nt;
   /* the names that may reach a park: defs whose bodies call one, to a fixpoint (a block that reaches one makes the
      names that run blocks -- call, and yield as __yield__ -- reach one) */
   ANameHash names; memset(&names, 0, sizeof names);
-  for (int round = 0; round < 64; round++) {
-    int grew = 0;
-    NT_FOREACH_KIND(nt, NK_DefNode, d) {
-      const char *dn = nt_str(nt, d, "name");
-      if (!dn || anh_has(&names, dn)) continue;
-      if (ph_reaches(nt, nt_ref(nt, d, "body"), &names, 0)) { anh_add(&names, dn); grew = 1; }
-    }
-    if (!anh_has(&names, "call")) {
-      NT_FOREACH_KIND(nt, NK_BlockNode, b) if (ph_reaches(nt, nt_ref(nt, b, "body"), &names, 0)) { anh_add(&names, "call"); anh_add(&names, "__yield__"); grew = 1; break; }
-    }
-    if (!grew) break;
-  }
+  ph_park_names(nt, &names);
   ph_names_cur = &names;
   int changed = 0, nprog = 0;
   /* (every file's program: a required file's tree is a program of its own) */
@@ -2288,6 +2393,296 @@ int desugar_park_hoist(Compiler *c) {
     for (int i = 0; i < nprog; i++) changed += ph_walk(c, nt, &names, progs[i], -1, 0);
     free(progs); }
   ph_names_cur = NULL;
+  anh_free(&names);
+  return changed;
+}
+
+
+/* ---- desugar_park_iters (--stackless-fibers, on the settled types) ------------------------------------------------
+   A builtin iterator whose block may park -- Array#each / each_with_index / map / select, Integer#times, Hash#each,
+   an Integer Range's each -- becomes a while loop in the function, so a site in its block is a statement of the
+   function's (codegen inlines such a block into a C loop whose state no record holds). The receiver is evaluated
+   once, the index steps ahead of the body (a `next` goes on to the next element), the block's own locals are nil
+   again at each element (a block's locals are fresh at each call), and the block's value collects for map and
+   select. Not for a block with redo or retry, with break or next where it gives a value the loop cannot (map,
+   select, or an each whose value is used), with numbered or destructured parameters, or for a receiver whose class
+   the program reopens with that method. Answers whether anything changed: the fixpoint runs again for the temps. */
+static int pi_has(const NodeTable *nt, int n, NodeKind k1, NodeKind k2, int in_closure_too, int depth) {
+  if (n < 0 || depth > 400) return 0;
+  NodeKind k = nt_kind(nt, n);
+  if (k == k1 || k == k2) return 1;
+  if (!in_closure_too && (k == NK_BlockNode || k == NK_LambdaNode || k == NK_DefNode || k == NK_WhileNode || k == NK_UntilNode)) return 0;
+  int ch;
+  for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); ) if (pi_has(nt, ch, k1, k2, in_closure_too, depth + 1)) return 1;
+  return 0;
+}
+/* the body's locals of the outer scopes one block nearer: depth past the blocks between it and the body, less one;
+   a declaration of the block's own (decl) is the enclosing block's now */
+static void pi_lift(NodeTable *nt, int n, int lvl, int blk, int outer, int depth) {
+  if (n < 0 || depth > 400) return;
+  NodeKind k = nt_kind(nt, n);
+  if (k == NK_LocalVariableReadNode || k == NK_LocalVariableWriteNode || k == NK_LocalVariableTargetNode ||
+      k == NK_LocalVariableOperatorWriteNode || k == NK_LocalVariableOrWriteNode || k == NK_LocalVariableAndWriteNode) {
+    long long d = nt_int(nt, n, "depth", 0);
+    if (d > lvl) nt_node_set_int(nt, n, "depth", d - 1);
+  }
+  if (nt_int(nt, n, "decl", -1) == blk) nt_node_set_int(nt, n, "decl", outer);
+  int inner = k == NK_BlockNode || k == NK_LambdaNode;
+  int ch;
+  for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); ) pi_lift(nt, ch, lvl + inner, blk, outer, depth + 1);
+}
+static int pi_call(Compiler *c, NodeTable *nt, int recv, const char *name, int arg, int like) {
+  int base = nt->count;
+  int args = arg >= 0 ? ast_args(nt, &arg, 1) : -1;
+  int call = ast_call(nt, recv, name, args);
+  if (call < 0) return -1;
+  comp_stamp_nodes_from(c, base, like);
+  nt_node_set_int(nt, call, "node_line", nt_int(nt, like, "node_line", 0));
+  nt_node_set_int(nt, call, "node_file", nt_int(nt, like, "node_file", 0));
+  return call;
+}
+static int pi_int(Compiler *c, NodeTable *nt, long long v, int like) {
+  int base = nt->count, n = ast_int(nt, v);
+  if (n >= 0) comp_stamp_nodes_from(c, base, like);
+  return n;
+}
+/* the block's required parameters' names (1 or 2 of them, nothing else), or 0 */
+static int pi_params(const NodeTable *nt, int blk, const char **pn, int want) {
+  int bp = nt_ref(nt, blk, "parameters");
+  if (bp < 0 || nt_kind(nt, bp) != NK_BlockParametersNode) return 0;
+  int lc = 0; nt_arr(nt, bp, "locals", &lc);
+  int ps = nt_ref(nt, bp, "parameters");
+  if (lc || ps < 0) return 0;
+  int rc = 0; const int *rq = nt_arr(nt, ps, "requireds", &rc);
+  int oc = 0, pc = 0, kc = 0;
+  nt_arr(nt, ps, "optionals", &oc); nt_arr(nt, ps, "posts", &pc); nt_arr(nt, ps, "keywords", &kc);
+  if (rc != want || oc || pc || kc || nt_ref(nt, ps, "rest") >= 0 || nt_ref(nt, ps, "keyword_rest") >= 0 || nt_ref(nt, ps, "block") >= 0) return 0;
+  for (int i = 0; i < rc; i++) {
+    if (nt_kind(nt, rq[i]) != NK_RequiredParameterNode || !nt_str(nt, rq[i], "name")) return 0;
+    pn[i] = nt_str(nt, rq[i], "name");
+  }
+  return 1;
+}
+/* the block's own locals besides its parameters (its "locals" list, comma-separated), each reset to nil */
+static int pi_resets(Compiler *c, NodeTable *nt, int blk, const char **pn, int npn, int like, int outer, int *out, int cap) {
+  const char *ls = nt_str(nt, blk, "locals");
+  int n = 0;
+  for (const char *q = ls ? ls : ""; *q && n < cap; ) {
+    const char *e = strchr(q, ',');
+    size_t len = e ? (size_t)(e - q) : strlen(q);
+    char nm[256];
+    if (len > 0 && len < sizeof nm) {
+      memcpy(nm, q, len); nm[len] = 0;
+      int is_param = 0;
+      for (int i = 0; i < npn; i++) if (sp_streq(pn[i], nm)) is_param = 1;
+      if (!is_param) {
+        int base = nt->count, nil0 = nt_new_node(nt, "NilNode");
+        if (nil0 >= 0) { comp_stamp_nodes_from(c, base, like); int w = ph_lvar(c, nt, 1, nm, nil0, like, outer); if (w >= 0) out[n++] = w; }
+      }
+    }
+    q = e ? e + 1 : q + len;
+  }
+  return n;
+}
+/* does a closure in n (nested in the block) read or write one of the block's own variables -- its parameters or its
+   locals? Each element's closure would then share the one variable a loop has, where each call of the block had its
+   own (a child the block starts that reads `i` later, say) */
+static int pi_closure_refs(const NodeTable *nt, int n, const char **own, int nown, int lvl, int depth) {
+  if (n < 0 || depth > 400) return 0;
+  NodeKind k = nt_kind(nt, n);
+  if (k == NK_DefNode) return 0;
+  if (lvl > 0 && (k == NK_LocalVariableReadNode || k == NK_LocalVariableWriteNode || k == NK_LocalVariableTargetNode ||
+                  k == NK_LocalVariableOperatorWriteNode || k == NK_LocalVariableOrWriteNode || k == NK_LocalVariableAndWriteNode)) {
+    const char *vn = nt_str(nt, n, "name");
+    for (int i = 0; vn && i < nown; i++) if (sp_streq(own[i], vn)) return 1;
+  }
+  if (k == NK_CallNode && lvl > 0) {   /* (binding, eval: every local) */
+    const char *cn = nt_str(nt, n, "name");
+    if (cn && (sp_streq(cn, "binding") || sp_streq(cn, "eval"))) return 1;
+  }
+  int inner = k == NK_BlockNode || k == NK_LambdaNode;
+  int ch;
+  for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); ) if (pi_closure_refs(nt, ch, own, nown, lvl + inner, depth + 1)) return 1;
+  return 0;
+}
+static int pi_rewrite(Compiler *c, NodeTable *nt, ANameHash *names, int st, int i, int s, int call, int wr, int used, int outer, int **nb, int *nnb, int *cnb) {
+  const char *nm = nt_str(nt, call, "name");
+  int blk = nt_ref(nt, call, "block"), recv = nt_ref(nt, call, "receiver");
+  if (!nm || blk < 0 || nt_kind(nt, blk) != NK_BlockNode || recv < 0 || nt_ref(nt, call, "arguments") >= 0) return 0;
+  int body = nt_ref(nt, blk, "body");
+  if (body < 0 || nt_kind(nt, body) != NK_StatementsNode || !ph_reaches(nt, body, names, 0)) return 0;
+  TyKind rt = infer_type(c, recv);
+  int is_map = sp_streq(nm, "map") || sp_streq(nm, "collect"), is_sel = sp_streq(nm, "select") || sp_streq(nm, "filter");
+  int is_each = sp_streq(nm, "each"), is_ewi = sp_streq(nm, "each_with_index"), is_times = sp_streq(nm, "times");
+  int kind = 0;   /* 1 Array, 2 Integer#times, 3 Hash, 4 Range */
+  if (ty_is_array(rt) && (is_each || is_ewi || is_map || is_sel) && !cplan_builtin_overridden(c, "Array", nm)) kind = 1;
+  else if (rt == TY_INT && is_times && !cplan_builtin_overridden(c, "Integer", "times")) kind = 2;
+  else if (ty_is_hash(rt) && is_each && !cplan_builtin_overridden(c, "Hash", "each")) kind = 3;
+  else if (ty_is_range(rt) && rt == TY_RANGE && is_each && nt_kind(nt, recv) == NK_RangeNode && !cplan_builtin_overridden(c, "Range", "each")) kind = 4;
+  if (!kind) return 0;
+  const char *pn[2] = { NULL, NULL };
+  int npn = (kind == 3 || is_ewi) ? 2 : 1;
+  if (!pi_params(nt, blk, pn, npn)) return 0;
+  if (pi_has(nt, body, NK_RedoNode, NK_RetryNode, 1, 0)) return 0;
+  {
+    const char *own[66]; int nown = 0;
+    for (int k = 0; k < npn; k++) own[nown++] = pn[k];
+    const char *ls = nt_str(nt, blk, "locals");
+    char buf[1024]; snprintf(buf, sizeof buf, "%s", ls ? ls : "");
+    for (char *q = buf; *q && nown < 66; ) {
+      char *e = strchr(q, ',');
+      if (e) *e = 0;
+      if (*q) own[nown++] = q;
+      if (!e) break;
+      q = e + 1;
+    }
+    if (pi_closure_refs(nt, body, own, nown, 0, 0)) return 0;
+  }
+  int jumps = pi_has(nt, body, NK_BreakNode, NK_NextNode, 0, 0);
+  if (jumps && (is_map || is_sel || used)) return 0;
+  if (pi_has(nt, body, NK_BreakNode, NK_BreakNode, 0, 0) && wr >= 0) return 0;
+  int bc = 0; nt_arr(nt, body, "body", &bc);
+  if ((is_map || is_sel) && bc <= 0) return 0;
+  /* names of the temps: the call's */
+  char an[64], in[64], en[64], rn[64], kn[64];
+  snprintf(an, sizeof an, "__pi_a_%d", call); snprintf(in, sizeof in, "__pi_i_%d", call); snprintf(en, sizeof en, "__pi_e_%d", call);
+  snprintf(rn, sizeof rn, "__pi_r_%d", call); snprintf(kn, sizeof kn, "__pi_k_%d", call);
+  Scope *sc = comp_scope_of(c, call);
+  scope_local_intern(sc, an); scope_local_intern(sc, in); scope_local_intern(sc, en); scope_local_intern(sc, rn); scope_local_intern(sc, kn);
+  pi_lift(nt, body, 0, blk, outer >= 0 && (nt_kind(nt, outer) == NK_BlockNode || nt_kind(nt, outer) == NK_LambdaNode) ? outer : -1, 0);
+  int pre[8], np = 0;
+  /* the receiver once; for a Hash its keys, for a Range its bounds */
+  if (kind == 4) {
+    int lo = nt_ref(nt, recv, "left"), hi = nt_ref(nt, recv, "right");
+    if (lo < 0 || hi < 0) return 0;
+    pre[np++] = ph_lvar(c, nt, 1, in, lo, call, outer);
+    pre[np++] = ph_lvar(c, nt, 1, en, hi, call, outer);
+  } else {
+    pre[np++] = ph_lvar(c, nt, 1, an, recv, call, outer);
+    if (kind == 3) pre[np++] = ph_lvar(c, nt, 1, kn, pi_call(c, nt, ph_lvar(c, nt, 0, an, -1, call, outer), "keys", -1, call), call, outer);
+    if (kind == 2) pre[np++] = ph_lvar(c, nt, 1, en, ph_lvar(c, nt, 0, an, -1, call, outer), call, outer);
+    pre[np++] = ph_lvar(c, nt, 1, in, pi_int(c, nt, 0, call), call, outer);
+  }
+  if (is_map || is_sel) {
+    int base = nt->count, arr = ast_array(nt, NULL, 0);
+    if (arr < 0) return 0;
+    comp_stamp_nodes_from(c, base, call);
+    pre[np++] = ph_lvar(c, nt, 1, rn, arr, call, outer);
+  }
+  /* the condition */
+  int cond;
+  if (kind == 4) {
+    int excl = (nt_int(nt, recv, "flags", 0) & NT_RANGE_EXCLUDE_END) != 0;
+    cond = pi_call(c, nt, ph_lvar(c, nt, 0, in, -1, call, outer), excl ? "<" : "<=", ph_lvar(c, nt, 0, en, -1, call, outer), call);
+  } else if (kind == 2) {
+    cond = pi_call(c, nt, ph_lvar(c, nt, 0, in, -1, call, outer), "<", ph_lvar(c, nt, 0, en, -1, call, outer), call);
+  } else {
+    int src = ph_lvar(c, nt, 0, kind == 3 ? kn : an, -1, call, outer);
+    cond = pi_call(c, nt, ph_lvar(c, nt, 0, in, -1, call, outer), "<", pi_call(c, nt, src, "length", -1, call), call);
+  }
+  /* the loop's head: the parameters bound, the index stepped, the block's locals reset */
+  int head[24], nh = 0;
+  int cur = ph_lvar(c, nt, 0, in, -1, call, outer);
+  if (kind == 1) {
+    head[nh++] = ph_lvar(c, nt, 1, pn[0], pi_call(c, nt, ph_lvar(c, nt, 0, an, -1, call, outer), "[]", cur, call), call, outer);
+    if (is_ewi) head[nh++] = ph_lvar(c, nt, 1, pn[1], ph_lvar(c, nt, 0, in, -1, call, outer), call, outer);
+  } else if (kind == 2 || kind == 4) {
+    head[nh++] = ph_lvar(c, nt, 1, pn[0], cur, call, outer);
+  } else {
+    head[nh++] = ph_lvar(c, nt, 1, pn[0], pi_call(c, nt, ph_lvar(c, nt, 0, kn, -1, call, outer), "[]", cur, call), call, outer);
+    head[nh++] = ph_lvar(c, nt, 1, pn[1], pi_call(c, nt, ph_lvar(c, nt, 0, an, -1, call, outer), "[]", ph_lvar(c, nt, 0, pn[0], -1, call, outer), call), call, outer);
+  }
+  head[nh++] = ph_lvar(c, nt, 1, in, pi_call(c, nt, ph_lvar(c, nt, 0, in, -1, call, outer), "+", pi_int(c, nt, 1, call), call), call, outer);
+  nh += pi_resets(c, nt, blk, pn, npn, call, outer, head + nh, 24 - nh);
+  for (int k = 0; k < nh; k++) if (head[k] < 0) return 0;
+  for (int k = 0; k < np; k++) if (pre[k] < 0) return 0;
+  if (cond < 0) return 0;
+  /* the body: the head, the block's statements, and for map / select its value collected */
+  int bc2 = 0; const int *bb = nt_arr(nt, body, "body", &bc2);
+  int nbody = nh + bc2 + 2;
+  int *lb = sp_xmalloc(sizeof(int) * (size_t)nbody), nlb = 0;
+  for (int k = 0; k < nh; k++) lb[nlb++] = head[k];
+  bb = nt_arr(nt, body, "body", &bc2);
+  for (int k = 0; k < bc2 - ((is_map || is_sel) ? 1 : 0); k++) lb[nlb++] = bb[k];
+  if (is_map || is_sel) {
+    int last = bb[bc2 - 1];
+    if (is_map) lb[nlb++] = pi_call(c, nt, ph_lvar(c, nt, 0, rn, -1, call, outer), "<<", last, call);
+    else {
+      int push = pi_call(c, nt, ph_lvar(c, nt, 0, rn, -1, call, outer), "<<", ph_lvar(c, nt, 0, pn[0], -1, call, outer), call);
+      lb[nlb++] = push >= 0 ? ph_guard(c, nt, 0, last, push, call) : -1;
+    }
+    if (lb[nlb - 1] < 0) { free(lb); return 0; }
+  }
+  int base = nt->count;
+  int lbody = ast_stmts(nt, lb, nlb), wl = nt_new_node(nt, "WhileNode");
+  free(lb);
+  if (lbody < 0 || wl < 0) return 0;
+  comp_stamp_nodes_from(c, base, call);
+  nt_node_set_ref(nt, wl, "predicate", cond);
+  nt_node_set_ref(nt, wl, "statements", lbody);
+  nt_node_set_int(nt, wl, "node_line", nt_int(nt, call, "node_line", 0));
+  nt_node_set_int(nt, wl, "node_file", nt_int(nt, call, "node_file", 0));
+  for (int round = 0; round < 16; round++) if (!ph_stmts(c, nt, names, lbody, outer)) break;
+  /* in the list: the temps, the loop, and the value where it is used or written */
+  SP_VEC_ENSURE(*nb, *cnb, *nnb + np + 2, 16);
+  for (int k = 0; k < np; k++) (*nb)[(*nnb)++] = pre[k];
+  (*nb)[(*nnb)++] = wl;
+  int val = (is_map || is_sel) ? ph_lvar(c, nt, 0, rn, -1, call, outer)
+          : kind == 4 ? -1 : ph_lvar(c, nt, 0, an, -1, call, outer);
+  if (wr >= 0) {
+    if (val < 0) return 0;
+    nt_node_set_ref(nt, wr, "value", val);
+    (*nb)[(*nnb)++] = wr;
+  } else if (used && val >= 0) (*nb)[(*nnb)++] = val;
+  (void)st; (void)i; (void)s;
+  return 1;
+}
+static int pi_stmts(Compiler *c, NodeTable *nt, ANameHash *names, int st, int outer) {
+  int bc = 0;
+  nt_arr(nt, st, "body", &bc);
+  if (bc <= 0) return 0;
+  int lp0 = comp_parent_map(c)[st];
+  int in_loop = lp0 >= 0 && (nt_kind(nt, lp0) == NK_WhileNode || nt_kind(nt, lp0) == NK_UntilNode);
+  int changed = 0, *nb = NULL, nnb = 0, cnb = 0;
+  for (int i = 0; i < bc; i++) {
+    int s = nt_arr(nt, st, "body", &bc)[i];
+    int used = !(i + 1 < bc || in_loop);
+    NodeKind sk = nt_kind(nt, s);
+    int call = -1, wr = -1;
+    if (sk == NK_CallNode) call = s;
+    else if (sk == NK_LocalVariableWriteNode && nt_int(nt, s, "depth", 0) == 0 && nt_kind(nt, nt_ref(nt, s, "value")) == NK_CallNode) { call = nt_ref(nt, s, "value"); wr = s; }
+    if (call >= 0 && pi_rewrite(c, nt, names, st, i, s, call, wr, used, outer, &nb, &nnb, &cnb)) { changed++; continue; }
+    SP_VEC_ENSURE(nb, cnb, nnb + 1, 16);
+    nb[nnb++] = s;
+  }
+  if (changed) nt_node_set_arr(nt, st, "body", nb, nnb);
+  free(nb);
+  return changed;
+}
+static int pi_walk(Compiler *c, NodeTable *nt, ANameHash *names, int n, int outer, int depth) {
+  if (n < 0 || depth > 2000) return 0;
+  NodeKind k = nt_kind(nt, n);
+  if (k == NK_ClassNode || k == NK_ModuleNode || k == NK_SingletonClassNode || k == NK_ProgramNode ||
+      k == NK_DefNode || k == NK_BlockNode || k == NK_LambdaNode) outer = n;
+  int changed = 0, ch, kids[64], nk = 0;
+  for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); ) {
+    if (nk < 64) kids[nk++] = ch;
+    else changed += pi_walk(c, nt, names, ch, outer, depth + 1);
+  }
+  for (int i = 0; i < nk; i++) changed += pi_walk(c, nt, names, kids[i], outer, depth + 1);
+  if (k == NK_StatementsNode) changed += pi_stmts(c, nt, names, n, outer);
+  return changed;
+}
+int desugar_park_iters(Compiler *c) {
+  if (!g_stackless_fibers) return 0;
+  NodeTable *nt = (NodeTable *)c->nt;
+  ANameHash names; memset(&names, 0, sizeof names);
+  ph_park_names(nt, &names);
+  int changed = 0, np = 0;
+  const int *pv = nt_nodes_of_kind(nt, NK_ProgramNode, &np);
+  int *progs = sp_xmalloc(sizeof(int) * (size_t)(np > 0 ? np : 1)); memcpy(progs, pv, sizeof(int) * (size_t)np);
+  for (int i = 0; i < np; i++) changed += pi_walk(c, nt, &names, progs[i], -1, 0);
+  free(progs);
   anh_free(&names);
   return changed;
 }

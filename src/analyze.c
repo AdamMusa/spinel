@@ -69448,6 +69448,8 @@ void analyze_program(Compiler *c) {
   double tm_fp = sp_timing_now();
   an_reach_park(c);   /* (the methods not reached, out of the rounds: an_reach_live_update) */
   AN_STEP_V("an_phase_infer_fixpoint", an_phase_infer_fixpoint(c));
+  /* (--stackless-fibers: a builtin iterator whose block may park, a loop on the settled types; its temps typed again) */
+  if (g_stackless_fibers && desugar_park_iters(c)) AN_STEP_V("an_phase_infer_fixpoint", an_phase_infer_fixpoint(c));
   /* (`n.x ||= v` on a receiver that settled nil) */
   int nil_cow = desugar_call_op_write(c, 1);
   nil_cow |= desugar_call_or_write_reopen(c, 1);

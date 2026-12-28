@@ -159,6 +159,7 @@ extern const char *g_park_seeds, *g_park_roots;
 extern int g_stackless_fibers;
 void an_park_plan(Compiler *c);
 int desugar_park_hoist(Compiler *c);
+int desugar_park_iters(Compiler *c);
 int park_fiber_stackless(Compiler *c, int call);
 int park_scope_transformed(Compiler *c, int si);
 int park_block_transformed(Compiler *c, int node);
