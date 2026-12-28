@@ -1804,7 +1804,7 @@ int emit_call_module_fn_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
   if (recv_is_const(c, nt, recv, "Fiber")) {
     enum { FIBOP_YIELD = MOD_OP_BASE, FIBOP_BLOCKING };
     static const ModArm k_fiber_arms[] = {
-      {"current", MOD_LIT0, 0, 0, "sp_fiber_current", 0},
+      {"current", MOD_LIT0, 0, 0, "sp_fiber_running()", 0},
       {"blocking?", MOD_LIT0, 0, 0, "(sp_Fiber_blocking_p(sp_fiber_current) ? sp_box_int(1) : sp_box_bool(0))", 0},
       {"scheduler", MOD_LIT0, 0, 0, "sp_box_nil()", 0}, {"current_scheduler", MOD_LIT0, 0, 0, "sp_box_nil()", 0},
       {"yield", FIBOP_YIELD, 0, -1, NULL, 0}, {"blocking", FIBOP_BLOCKING, 0, 0, NULL, 0},

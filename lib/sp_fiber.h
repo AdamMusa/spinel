@@ -103,6 +103,8 @@ void sp_fiber_release_stack(sp_Fiber *f);
    root fiber it is initialized to stays a shared static until per-worker root
    fibers land with the workers.) */
 extern SP_TLS sp_Fiber *sp_fiber_current;
+/* Fiber.current: a stackless fiber running on the current fiber's stack, else that fiber */
+#define sp_fiber_running() ((sp_sfiber_cur && sp_sfiber_owner == sp_fiber_current) ? sp_sfiber_cur : sp_fiber_current)
 /* asking_name for a thread whose sp_fiber_current is NULL */
 extern SP_TLS unsigned char sp_main_asking_name;
 
@@ -136,6 +138,9 @@ typedef struct sp_rw_desc { unsigned size; unsigned n; const unsigned *off; cons
 void *sp_rw_push(const sp_rw_desc *d);
 void *sp_rw_pop(const sp_rw_desc *d);
 sp_Fiber *sp_Fiber_new_stackless(void (*body)(sp_Fiber *));
+/* The stackless fiber running now, and the fiber whose stack it runs on. sp_fiber_current stays that fiber (a whole
+   sp_Fiber, which the runtime's switches and per-fiber state read); Fiber.current and Fiber.yield go by these. */
+extern SP_TLS sp_Fiber *sp_sfiber_cur, *sp_sfiber_owner;
 /* bytes held by a parked stackless fiber: its record and its frames (for measurement) */
 size_t sp_fiber_stackless_bytes(sp_Fiber *f);
 

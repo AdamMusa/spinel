@@ -1627,7 +1627,7 @@ else{f->state=1;sp_ctx_swap(&f->caller_ctx,&f->ctx);}f->resumer=NULL;sp_fiber_re
    to (its caller_ctx is unset) -- yielding from either would swap to a garbage
    context, so raise instead (matching CRuby's FiberError). */
 static sp_RbVal sp_sfiber_yield(sp_Fiber *f, sp_RbVal val);
-sp_RbVal sp_Fiber_yield(sp_RbVal val){if(sp_fiber_current&&sp_fiber_current->stackless)return sp_sfiber_yield(sp_fiber_current,val);SP_GC_ROOT_RBVAL(val);sp_Fiber*f=sp_fiber_current;if(f==&sp_fiber_root||f->transferred){sp_raise_cls("FiberError","attempt to yield on a not resumed fiber");}f->yielded_value=val;f->state=2;SP_TSAN_SWITCH(f->caller_fiber);sp_ctx_swap(&f->ctx,&f->caller_ctx);sp_fiber_reap_dead();if(!f->inject_defer&&SP_INJECT_PEEK(f)&&!sp_fiber_masked(f,f,0))sp_fiber_consume_inject(f);return f->resumed_value;}
+sp_RbVal sp_Fiber_yield(sp_RbVal val){if(sp_sfiber_cur&&sp_sfiber_owner==sp_fiber_current)return sp_sfiber_yield(sp_sfiber_cur,val);SP_GC_ROOT_RBVAL(val);sp_Fiber*f=sp_fiber_current;if(f==&sp_fiber_root||f->transferred){sp_raise_cls("FiberError","attempt to yield on a not resumed fiber");}f->yielded_value=val;f->state=2;SP_TSAN_SWITCH(f->caller_fiber);sp_ctx_swap(&f->ctx,&f->caller_ctx);sp_fiber_reap_dead();if(!f->inject_defer&&SP_INJECT_PEEK(f)&&!sp_fiber_masked(f,f,0))sp_fiber_consume_inject(f);return f->resumed_value;}
 sp_bool sp_Fiber_alive(sp_Fiber*f){return f->state!=3;}
 /* A main fiber -- the root (no stack of its own) or a Thread's -- is
    blocking; a Fiber.new one only when asked to be. */
@@ -1763,6 +1763,7 @@ void sp_mark_fiber_root_storage(void){if(sp_fiber_root.storage)sp_gc_mark(sp_fib
 
 /* ---- stackless fibers ------------------------------------------------------ */
 SP_TLS int sp_rw;
+SP_TLS sp_Fiber *sp_sfiber_cur, *sp_sfiber_owner;
 /* The records of an unwind, pushed from the park point up: each is the descriptor, the locals (d->size, rounded up
    to 8) and the record's whole size at its end, so a rewind pops them back from the end. */
 static SP_TLS unsigned char *sp_rw_buf;
@@ -1856,10 +1857,11 @@ static sp_RbVal sp_sfiber_resume(sp_Fiber *f, sp_RbVal val) {
   if (f->state == 3) sp_raise_cls("FiberError", "attempt to resume a terminated fiber");
   if (f->state == 1) sp_raise_cls("FiberError", "attempt to resume the current fiber");
   f->resumed_value = val;
-  sp_Fiber *prev = sp_fiber_current;
+  /* it runs on the current fiber's stack: that fiber stays sp_fiber_current */
+  sp_Fiber *prev_sf = sp_sfiber_cur, *prev_owner = sp_sfiber_owner;
   int fresh = f->state == 0;
-  f->resumer = prev; f->state = 1;
-  sp_fiber_current = f;
+  f->resumer = sp_fiber_running(); f->state = 1;
+  sp_sfiber_cur = f; sp_sfiber_owner = sp_fiber_current;
   int nroots = sp_gc_nroots;
   jmp_buf base;
   if (setjmp(base) == 0) {
@@ -1874,11 +1876,11 @@ static sp_RbVal sp_sfiber_resume(sp_Fiber *f, sp_RbVal val) {
     sp_exc_disarm();
     sp_gc_nroots = nroots;
     sp_rw = SP_RW_NORMAL; sp_rw_len = 0; sp_rw_frames = NULL;
-    sp_fiber_current = prev; f->resumer = NULL; f->state = 3; f->sl_len = 0;
+    sp_sfiber_cur = prev_sf; sp_sfiber_owner = prev_owner; f->resumer = NULL; f->state = 3; f->sl_len = 0;
     free(f->sl_frames); f->sl_frames = NULL; f->sl_cap = 0;
     sp_fiber_reraise(cls, msg, obj);
   }
-  sp_fiber_current = prev; f->resumer = NULL;
+  sp_sfiber_cur = prev_sf; sp_sfiber_owner = prev_owner; f->resumer = NULL;
   if (sp_rw == SP_RW_UNWIND) {
     /* parked: the records become the fiber's frames */
     size_t len = sp_rw_len;

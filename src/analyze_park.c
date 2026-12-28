@@ -1514,7 +1514,15 @@ void an_park_plan(Compiler *c) {
   NT_FOREACH_KIND(p.nt, NK_CallNode, n) {
     const char *nm = nt_str(p.nt, n, "name");
     int recv = nt_ref(p.nt, n, "receiver");
-    if (!nm || recv < 0) continue;
+    if (!nm) continue;
+    /* fiber-local state (Thread.current[:k], Fiber[:k]): a stackless fiber shares its stack owner's */
+    if ((sp_streq(nm, "[]") || sp_streq(nm, "[]=") || sp_streq(nm, "key?") || sp_streq(nm, "fetch") || sp_streq(nm, "keys")) && recv >= 0) {
+      const char *rc0 = pk_const_name(p.nt, recv);
+      int tc = nt_kind(p.nt, recv) == NK_CallNode && sp_streq(nt_str(p.nt, recv, "name") ? nt_str(p.nt, recv, "name") : "", "current") &&
+               pk_const_name(p.nt, nt_ref(p.nt, recv, "receiver")) && sp_streq(pk_const_name(p.nt, nt_ref(p.nt, recv, "receiver")), "Thread");
+      if ((rc0 && sp_streq(rc0, "Fiber")) || tc) { off_why = "the program keeps fiber-local state (Thread.current[], Fiber[])"; off_at = n; break; }
+    }
+    if (recv < 0) continue;
     if (sp_streq(nm, "transfer") || sp_streq(nm, "kill") || sp_streq(nm, "backtrace") || sp_streq(nm, "backtrace_locations") ||
         sp_streq(nm, "storage") || sp_streq(nm, "storage=") || sp_streq(nm, "blocking?") ||
         (sp_streq(nm, "raise") && (infer_type(c, recv) == TY_FIBER || infer_type(c, recv) == TY_POLY))) {

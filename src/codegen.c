@@ -11257,11 +11257,32 @@ static void rw_kinds_scan(const char *t, size_t len) {
       for (size_t i = 0; i + pl <= len; i++) if (!memcmp(t + i, pat, pl)) { g_rw_kind[v] = roots[r].kind; break; }
     }
 }
+/* a transformed function emitted while another is (a Fiber.new or a proc in its body): the outer one's state waits */
+typedef struct { int on, void_site, max, nvar, cvar; unsigned char wrapped[512], labelled[512]; int site_node[512];
+                 char **var; unsigned char *kind; size_t cases_at; const char *fname; } RwSaved;
+static RwSaved *g_rw_stack; static int g_rw_depth, g_rw_cap;
+static void rw_push(void) {
+  if (g_rw_depth == g_rw_cap) { g_rw_cap = g_rw_cap ? g_rw_cap * 2 : 4; g_rw_stack = sp_xrealloc(g_rw_stack, sizeof(RwSaved) * (size_t)g_rw_cap); }
+  RwSaved *x = &g_rw_stack[g_rw_depth++];
+  x->on = g_rw_on; x->void_site = g_rw_void_site; x->max = g_rw_max; x->nvar = g_rw_nvar; x->cvar = g_rw_cvar;
+  memcpy(x->wrapped, g_rw_wrapped, sizeof g_rw_wrapped); memcpy(x->labelled, g_rw_labelled, sizeof g_rw_labelled);
+  memcpy(x->site_node, g_rw_site_node, sizeof g_rw_site_node);
+  x->var = g_rw_var; x->kind = g_rw_kind; x->cases_at = g_rw_cases_at; x->fname = g_rw_fname;
+  g_rw_var = NULL; g_rw_kind = NULL; g_rw_nvar = g_rw_cvar = 0;
+}
+static void rw_pop(void) {
+  for (int i = 0; i < g_rw_nvar; i++) free(g_rw_var[i]);
+  free(g_rw_var); free(g_rw_kind);
+  RwSaved *x = &g_rw_stack[--g_rw_depth];
+  g_rw_on = x->on; g_rw_void_site = x->void_site; g_rw_max = x->max; g_rw_nvar = x->nvar; g_rw_cvar = x->cvar;
+  memcpy(g_rw_wrapped, x->wrapped, sizeof g_rw_wrapped); memcpy(g_rw_labelled, x->labelled, sizeof g_rw_labelled);
+  memcpy(g_rw_site_node, x->site_node, sizeof g_rw_site_node);
+  g_rw_var = x->var; g_rw_kind = x->kind; g_rw_cases_at = x->cases_at; g_rw_fname = x->fname;
+}
 static void rw_begin(Buf *b, const char *fname, const char *sig, size_t siglen, size_t pro_off, int with_self) {
+  rw_push();
   g_rw_on = 1; g_rw_max = 0; g_rw_void_site = -1; g_rw_fname = fname;
   memset(g_rw_wrapped, 0, sizeof g_rw_wrapped); memset(g_rw_labelled, 0, sizeof g_rw_labelled);
-  for (int i = 0; i < g_rw_nvar; i++) free(g_rw_var[i]);
-  g_rw_nvar = 0;
   if (sig) rw_vars_scan(sig, siglen, with_self);
   rw_vars_scan(b->p + pro_off, b->len - pro_off, with_self);
   rw_kinds_scan(b->p + pro_off, b->len - pro_off);
@@ -11276,9 +11297,8 @@ static void rw_begin(Buf *b, const char *fname, const char *sig, size_t siglen, 
   buf_puts(b, "    int _sp_site = 0; (void)_sp_site; int _sp_go = 0; (void)_sp_go; int _sp_exc_top0 = sp_exc_top; (void)_sp_exc_top0;\n");
   buf_puts(b, "    if (SP_UNLIKELY(sp_rw == SP_RW_REWIND)) {\n      struct _sp_rec *_sp_r = (struct _sp_rec *)sp_rw_pop(&_sp_desc);\n");
   for (int i = 0; i < g_rw_nvar; i++) buf_printf(b, "      memcpy((void *)&%s, (const void *)&_sp_r->v%d, sizeof %s);\n", g_rw_var[i], i, g_rw_var[i]);
-  buf_puts(b, "      switch (_sp_r->site) {");
+  buf_puts(b, "      switch (_sp_r->site) {/*SP_RW_CASES*/ default: abort(); }\n    }\n");
   g_rw_cases_at = b->len;
-  buf_puts(b, " default: abort(); }\n    }\n");
 }
 static void rw_end(Compiler *c, Buf *b, const char *ret_stmt, int def_node) {
   /* every labelled statement's call wrapped, and every wrapped call labelled */
@@ -11297,7 +11317,21 @@ static void rw_end(Compiler *c, Buf *b, const char *ret_stmt, int def_node) {
     if (nch) buf_printf(&cases, " case %d: _sp_go = %d; goto _sp_rg%d;", k, k, ch[0]);
     else buf_printf(&cases, " case %d: goto _sp_rs%d;", k, k);
   }
-  if (cases.len) buf_insert_at(b, g_rw_cases_at, cases.p);
+  if (cases.len) {
+    /* (found again: text inserted ahead of it since, by preludes or post-passes, moves it) */
+    const char *mark = "/*SP_RW_CASES*/";
+    char *at = NULL;
+    for (char *q = b->p; (q = strstr(q, mark)); q++) at = q;
+    if (!at) { fprintf(stderr, "spinel: --stackless-fibers: the rewind switch of %s is gone (internal error)\n", g_rw_fname); exit(1); }
+    size_t off = (size_t)(at - b->p);
+    buf_erase(b, off, strlen(mark));
+    buf_insert_at(b, off, cases.p);
+  }
+  else {
+    char *at = NULL;
+    for (char *q = b->p; (q = strstr(q, "/*SP_RW_CASES*/")); q++) at = q;
+    if (at) buf_erase(b, (size_t)(at - b->p), strlen("/*SP_RW_CASES*/"));
+  }
   free(cases.p);
   buf_printf(b, "    %s   /* (the normal end: _sp_spill is reached only by a goto) */\n", ret_stmt);
   buf_puts(b, "  _sp_spill: {\n    sp_exc_top = _sp_exc_top0;   /* (the handlers of the begins it leaves: they are armed again on the rewind) */\n"
@@ -11305,7 +11339,7 @@ static void rw_end(Compiler *c, Buf *b, const char *ret_stmt, int def_node) {
   for (int i = 0; i < g_rw_nvar; i++) buf_printf(b, "    memcpy((void *)&_sp_w->v%d, (const void *)&%s, sizeof %s);\n", i, g_rw_var[i], g_rw_var[i]);
   buf_printf(b, "    %s\n  }\n", ret_stmt);
   (void)c; (void)def_node;
-  g_rw_on = 0;
+  rw_pop();
 }
 /* (codegen_stmt.c) a statement a site's call is re-issued from */
 void rw_label_stmt(Compiler *c, int id, Buf *b) {

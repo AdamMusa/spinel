@@ -7746,7 +7746,7 @@ int emit_call_class_value_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
       buf_puts(b, "; "); emit_class_id_is(c, CORE_THREAD, cid_expr, b); buf_puts(b, " ? ");
       emit_boxed_text(c, TY_THREAD, "sp_Thread_current()", b);
       buf_puts(b, " : "); emit_class_id_is(c, CORE_FIBER, cid_expr, b); buf_puts(b, " ? ");
-      emit_boxed_text(c, TY_FIBER, "sp_fiber_current", b);
+      emit_boxed_text(c, TY_FIBER, "sp_fiber_running()", b);
       buf_puts(b, " : (sp_raise_cls(\"NoMethodError\", (&(\"\\xff\" \"undefined method 'current' for class\")[1])), sp_box_nil()); })");
       return 1;
     }

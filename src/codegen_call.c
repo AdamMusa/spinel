@@ -24029,7 +24029,7 @@ static int emit_unresolved_class_value(Compiler *c, int id, int recv, const char
     buf_printf(b, "; (_t%d.tag == SP_TAG_CLASS && ", t); emit_class_id_is(c, CORE_THREAD, cid_expr, b); buf_puts(b, ") ? ");
     emit_boxed_text(c, TY_THREAD, "sp_Thread_current()", b);
     buf_printf(b, " : (_t%d.tag == SP_TAG_CLASS && ", t); emit_class_id_is(c, CORE_FIBER, cid_expr, b); buf_puts(b, ") ? ");
-    emit_boxed_text(c, TY_FIBER, "sp_fiber_current", b);
+    emit_boxed_text(c, TY_FIBER, "sp_fiber_running()", b);
     buf_printf(b, " : (sp_raise_nomethod(sp_nomethod_msg(\"current\", _t%d)), sp_box_nil()); })", t);
     return 1;
   }
