@@ -618,7 +618,16 @@ static int fx_ffi_sources_build(void) {
     char *so = strdup(sp_sprintf("%s" FX_SO_EXT, base));
     if (access(so, R_OK)) {
       char *c = strdup(sp_sprintf("%s.%d.c", base, (int)getpid()));
+#ifdef _WIN32
+      /* linked under its own name in a directory of its own, then moved:
+         a DLL keeps the name it was linked as, and a later one linked
+         against it (below) imports from that name */
+      char *tmpdir = strdup(sp_sprintf("%s.%d.d", base, (int)getpid()));
+      mkdir(tmpdir, 0700);
+      char *tmp = strdup(sp_sprintf("%s/%s", tmpdir, strrchr(so, '/') + 1));
+#else
       char *tmp = strdup(sp_sprintf("%s.%d" FX_SO_EXT, base, (int)getpid()));
+#endif
       char *log = strdup(sp_sprintf("%s.log", base));
       FILE *f = fopen(c, "w");
       if (f) {
@@ -655,10 +664,21 @@ static int fx_ffi_sources_build(void) {
       } else {
         fx_ffi_source_fail(strdup(sp_sprintf("cannot write %s", c)));
       }
+#ifdef _WIN32
+      rmdir(tmpdir);
+      free(tmpdir);
+#endif
       free(c), free(tmp), free(log);
     }
     if (!access(so, R_OK)) {
+#ifdef _WIN32
+      /* (noted with the DLLs ffi_lib opened: a fragment compiled later
+         calls this one's functions through it, where a shared object
+         leaves them to the process's global symbols) */
+      void *h = fx_ffi_dlopen_note(so);
+#else
       void *h = dlopen(so, RTLD_NOW | RTLD_GLOBAL);
+#endif
       if (h) {
         ok = 1;
 #ifdef _WIN32
