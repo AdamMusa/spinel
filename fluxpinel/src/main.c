@@ -143,12 +143,12 @@ static const char *fx_gem_dirs(void) {
   size_t n = strlen(FX_ROOT), size = strlen(list) + 1;
   if (done) return done;
   if (!root) return list;
-  for (const char *p = list; p; p = strchr(p + 1, ':')) size += strlen(root) + 1;
+  for (const char *p = list; p; p = strchr(p + 1, FX_PATH_SEP)) size += strlen(root) + 1;
   char *out = malloc(size);
   if (!out) return list;
   out[0] = 0;
   for (const char *p = list; *p;) {
-    const char *end = strchr(p, ':');
+    const char *end = strchr(p, FX_PATH_SEP);
     size_t len = end ? (size_t)(end - p) : strlen(p);
     char *dir = strndup(p, len);
     if (dir && !strncmp(dir, FX_ROOT, n) && dir[n] == '/') {
@@ -162,7 +162,7 @@ static const char *fx_gem_dirs(void) {
       }
     }
     if (dir) {
-      if (out[0]) strcat(out, ":");
+      if (out[0]) strcat(out, FX_PATH_SEP_S);
       strcat(out, dir);
       free(dir);
     }

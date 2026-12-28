@@ -2078,7 +2078,10 @@ static void build_cc_command(const CliOpts *o, const char *lib_dir, const char *
   if (!o->target_wasi && !cc_newlib) add_platform_flags(cmd, bi, SPINEL_PLATFORM_LIBS, lib_dir);
 #endif
   bi_put(bi, "define", ov_define);
-#if !defined(__APPLE__)
+#if defined(_WIN32)
+  /* PE: MinGW's gcc has no -rdynamic; the exported symbols name the frames */
+  if (o->debug && !o->target_wasi) s_add(cmd, "-Wl,--export-all-symbols ");
+#elif !defined(__APPLE__)
   if (o->debug && !o->target_wasi) s_add(cmd, "-rdynamic ");  /* ELF: name user frames in backtraces */
 #endif
   /* An ffi_lib name whose archive already arrived as an explicit --link
