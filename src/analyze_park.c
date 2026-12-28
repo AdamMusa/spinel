@@ -1759,9 +1759,18 @@ static ANameHash *ph_names_cur;   /* (the names of desugar_park_hoist's run, for
 static int ph_stmts(Compiler *c, NodeTable *nt, ANameHash *names, int st, int blk);
 /* a call's operands in the order Ruby evaluates them: its receiver, its arguments, a keyword hash's values (a plain
    key each); 0 where one cannot move (a splat, a block argument, forwarding, a double splat) */
-typedef struct { int holder, kind, idx; } PhOp;   /* kind 0: holder's receiver; 1: ArgumentsNode holder's idx; 2: AssocNode holder's value */
+typedef struct { int holder, kind, idx; } PhOp;   /* kind 0: holder's receiver; 1: ArgumentsNode holder's idx; 2: AssocNode holder's value; 3: ArrayNode holder's element idx */
 static int ph_ops(const NodeTable *nt, int call, PhOp *ops, int cap, int *nops) {
   int n = 0;
+  if (nt_kind(nt, call) == NK_ArrayNode) {   /* (an Array literal: its elements, in order) */
+    int ec = 0; const int *es = nt_arr(nt, call, "elements", &ec);
+    for (int e = 0; e < ec; e++) {
+      if (nt_kind(nt, es[e]) == NK_SplatNode || n >= cap) return 0;
+      ops[n++] = (PhOp){ call, 3, e };
+    }
+    *nops = n;
+    return 1;
+  }
   if (nt_ref(nt, call, "receiver") >= 0 && n < cap) ops[n++] = (PhOp){ call, 0, 0 };
   int args = nt_ref(nt, call, "arguments"), ac = 0;
   const int *av = args >= 0 ? nt_arr(nt, args, "arguments", &ac) : NULL;
@@ -1786,17 +1795,18 @@ static int ph_ops(const NodeTable *nt, int call, PhOp *ops, int cap, int *nops) 
 static int ph_get(const NodeTable *nt, PhOp o) {
   if (o.kind == 0) return nt_ref(nt, o.holder, "receiver");
   if (o.kind == 2) return nt_ref(nt, o.holder, "value");
-  int ac = 0; const int *av = nt_arr(nt, o.holder, "arguments", &ac);
+  int ac = 0; const int *av = nt_arr(nt, o.holder, o.kind == 3 ? "elements" : "arguments", &ac);
   return o.idx < ac ? av[o.idx] : -1;
 }
 static void ph_set(NodeTable *nt, PhOp o, int v) {
   if (o.kind == 0) { nt_node_set_ref(nt, o.holder, "receiver", v); return; }
   if (o.kind == 2) { nt_node_set_ref(nt, o.holder, "value", v); return; }
-  int ac = 0; const int *av = nt_arr(nt, o.holder, "arguments", &ac);
+  const char *key = o.kind == 3 ? "elements" : "arguments";
+  int ac = 0; const int *av = nt_arr(nt, o.holder, key, &ac);
   int *na = sp_xmalloc(sizeof(int) * (size_t)(ac > 0 ? ac : 1));
   memcpy(na, av, sizeof(int) * (size_t)ac);
   na[o.idx] = v;
-  nt_node_set_arr(nt, o.holder, "arguments", na, ac);
+  nt_node_set_arr(nt, o.holder, key, na, ac);
   free(na);
 }
 /* `v = <if>` whose branches end in a value each (an else at every level): the write moved into each branch, its last
@@ -1859,6 +1869,100 @@ static int ph_branch_write(Compiler *c, NodeTable *nt, int w, int ifn, int first
   }
   return 1;
 }
+/* Does a rescue clause's body need the handler it runs in: a bare raise (the exception being handled), retry, redo,
+   $! or $@, or a closure (which might do so later)? */
+static int ph_needs_handler(const NodeTable *nt, int n, int depth) {
+  if (n < 0 || depth > 400) return 0;
+  NodeKind k = nt_kind(nt, n);
+  if (k == NK_RetryNode || k == NK_RedoNode || k == NK_DefNode || k == NK_BlockNode || k == NK_LambdaNode) return 1;
+  if (k == NK_GlobalVariableReadNode) {
+    const char *g = nt_str(nt, n, "name");
+    if (g && (sp_streq(g, "$!") || sp_streq(g, "$@"))) return 1;
+  }
+  if (k == NK_CallNode) {
+    const char *cn = nt_str(nt, n, "name");
+    if (cn && (sp_streq(cn, "raise") || sp_streq(cn, "fail")) && nt_ref(nt, n, "receiver") < 0 && nt_ref(nt, n, "arguments") < 0) return 1;
+  }
+  int ch;
+  for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); ) if (ph_needs_handler(nt, ch, depth + 1)) return 1;
+  return 0;
+}
+static int ph_new_lvar(Compiler *c, NodeTable *nt, const char *kind, const char *name, int like, int blk) {
+  int base = nt->count, n = nt_new_node(nt, kind);
+  if (n < 0) return -1;
+  comp_stamp_nodes_from(c, base, like);
+  nt_node_set_str(nt, n, "name", name);
+  nt_node_set_int(nt, n, "node_line", nt_int(nt, like, "node_line", 0));
+  nt_node_set_int(nt, n, "node_file", nt_int(nt, like, "node_file", 0));
+  if (blk >= 0 && (nt_kind(nt, blk) == NK_BlockNode || nt_kind(nt, blk) == NK_LambdaNode)) nt_node_set_int(nt, n, "decl", blk);
+  return n;
+}
+/* `begin B rescue E => e; C end` (a statement whose value goes unused, no ensure, no else) with C that may park:
+   `m = nil; begin B rescue E => e; m = e end; if m; C; end` (m = true for a clause without a name). C then runs where a
+   site can park, after the handler is gone, as it would once the clause ends; the clause must not need the handler
+   (ph_needs_handler). Appends the statements to out; 0 where it does not apply. */
+static int ph_rescue_out(Compiler *c, NodeTable *nt, ANameHash *names, int bg, int blk, int **out, int *nout, int *cout) {
+  if (nt_ref(nt, bg, "ensure_clause") >= 0 || nt_ref(nt, bg, "else_clause") >= 0) return 0;
+  int any = 0;
+  for (int r = nt_ref(nt, bg, "rescue_clause"); r >= 0; r = nt_ref(nt, r, "subsequent")) {
+    if (nt_kind(nt, r) != NK_RescueNode) return 0;
+    int st = nt_ref(nt, r, "statements");
+    if (st < 0 || !ph_reaches(nt, st, names, 0)) continue;
+    if (ph_needs_handler(nt, st, 0)) return 0;
+    int ref = nt_ref(nt, r, "reference");
+    if (ref >= 0 && (nt_kind(nt, ref) != NK_LocalVariableTargetNode || nt_int(nt, ref, "depth", 0) != 0)) return 0;
+    any = 1;
+  }
+  if (!any) return 0;
+  int after[16], na = 0;
+  for (int r = nt_ref(nt, bg, "rescue_clause"); r >= 0 && na < 16; r = nt_ref(nt, r, "subsequent")) {
+    int st = nt_ref(nt, r, "statements");
+    if (st < 0 || !ph_reaches(nt, st, names, 0)) continue;
+    char mname[64];
+    snprintf(mname, sizeof mname, "__ph_rs_%d", r);
+    scope_local_intern(comp_scope_of(c, bg), mname);
+    /* m = nil, ahead of the begin */
+    int w0 = ph_new_lvar(c, nt, "LocalVariableWriteNode", mname, bg, blk), nil0 = nt_new_node(nt, "NilNode");
+    if (w0 < 0 || nil0 < 0) return 0;
+    comp_stamp_nodes_from(c, nil0, bg);
+    nt_node_set_ref(nt, w0, "value", nil0);
+    SP_VEC_ENSURE(*out, *cout, *nout + 1, 16);
+    (*out)[(*nout)++] = w0;
+    /* the clause: m = e (or true) */
+    int ref = nt_ref(nt, r, "reference");
+    int mv;
+    if (ref >= 0) {
+      mv = ph_new_lvar(c, nt, "LocalVariableReadNode", nt_str(nt, ref, "name"), r, blk);
+    } else {
+      int base = nt->count;
+      mv = nt_new_node(nt, "TrueNode");
+      if (mv >= 0) comp_stamp_nodes_from(c, base, r);
+    }
+    int w1 = ph_new_lvar(c, nt, "LocalVariableWriteNode", mname, r, blk);
+    int base = nt->count, ns = nt_new_node(nt, "StatementsNode");
+    if (mv < 0 || w1 < 0 || ns < 0) return 0;
+    comp_stamp_nodes_from(c, base, r);
+    nt_node_set_ref(nt, w1, "value", mv);
+    nt_node_set_arr(nt, ns, "body", &w1, 1);
+    nt_node_set_ref(nt, r, "statements", ns);
+    /* if m; C; end, after the begin */
+    int rd = ph_new_lvar(c, nt, "LocalVariableReadNode", mname, r, blk);
+    base = nt->count;
+    int ifn = nt_new_node(nt, "IfNode");
+    if (rd < 0 || ifn < 0) return 0;
+    comp_stamp_nodes_from(c, base, r);
+    nt_node_set_ref(nt, ifn, "predicate", rd);
+    nt_node_set_ref(nt, ifn, "statements", st);
+    nt_node_set_int(nt, ifn, "node_line", nt_int(nt, st, "node_line", 0));
+    nt_node_set_int(nt, ifn, "node_file", nt_int(nt, st, "node_file", 0));
+    after[na++] = ifn;
+    for (int round = 0; round < 16; round++) if (!ph_stmts(c, nt, names, st, blk)) break;
+  }
+  SP_VEC_ENSURE(*out, *cout, *nout + 1 + na, 16);
+  (*out)[(*nout)++] = bg;
+  for (int i = 0; i < na; i++) (*out)[(*nout)++] = after[i];
+  return 1;
+}
 /* one StatementsNode's park sites, one round: a statement's call that may park has its operands that are not plain
    reads moved into temps ahead of it (a rewind re-issues the call: they must not run again); a statement's call that
    does not park but has an operand that may, the operands up to the last such moved likewise (then a statement of
@@ -1872,6 +1976,13 @@ static int ph_stmts(Compiler *c, NodeTable *nt, ANameHash *names, int st, int bl
     int s = nt_arr(nt, st, "body", &bc)[i];   /* (re-read: new nodes may move the arrays) */
     int call = -1;
     NodeKind sk = nt_kind(nt, s);
+    /* a rescue clause that may park, out of its begin (a begin whose value goes unused: not the list's last, unless
+       a loop's body holds the list) */
+    if (sk == NK_BeginNode && nt_ref(nt, s, "rescue_clause") >= 0) {
+      int lp = comp_parent_map(c)[st];
+      int unused = i + 1 < bc || (lp >= 0 && (nt_kind(nt, lp) == NK_WhileNode || nt_kind(nt, lp) == NK_UntilNode));
+      if (unused && ph_rescue_out(c, nt, names, s, blk, &nb, &nnb, &cnb)) { changed++; continue; }
+    }
     /* `v = c ? A : B` whose branch may park: `if c then v = A else v = B end` */
     if (sk == NK_LocalVariableWriteNode) {
       int iv = nt_ref(nt, s, "value");
@@ -1884,15 +1995,16 @@ static int ph_stmts(Compiler *c, NodeTable *nt, ANameHash *names, int st, int bl
         continue;
       }
     }
-    if (sk == NK_CallNode) call = s;
-    else if ((sk == NK_LocalVariableWriteNode || sk == NK_InstanceVariableWriteNode) && nt_kind(nt, nt_ref(nt, s, "value")) == NK_CallNode) call = nt_ref(nt, s, "value");
+    if (sk == NK_CallNode || sk == NK_ArrayNode) call = s;
+    else if ((sk == NK_LocalVariableWriteNode || sk == NK_InstanceVariableWriteNode) &&
+             (nt_kind(nt, nt_ref(nt, s, "value")) == NK_CallNode || nt_kind(nt, nt_ref(nt, s, "value")) == NK_ArrayNode)) call = nt_ref(nt, s, "value");
     else if (sk == NK_ReturnNode) {
       int ra = nt_ref(nt, s, "arguments"), rc = 0;
       const int *rv = ra >= 0 ? nt_arr(nt, ra, "arguments", &rc) : NULL;
-      if (rc == 1 && nt_kind(nt, rv[0]) == NK_CallNode) call = rv[0];
+      if (rc == 1 && (nt_kind(nt, rv[0]) == NK_CallNode || nt_kind(nt, rv[0]) == NK_ArrayNode)) call = rv[0];
     }
     PhOp ops[24]; int nops = 0, upto = -1;
-    if (call >= 0 && nt_ref(nt, call, "block") < 0 && ph_ops(nt, call, ops, 24, &nops)) {
+    if (call >= 0 && (nt_kind(nt, call) == NK_ArrayNode || nt_ref(nt, call, "block") < 0) && ph_ops(nt, call, ops, 24, &nops)) {
       const char *nm = nt_str(nt, call, "name");
       /* (a setter, an index write or an operator parks as an operand's statement only: its value is the assigned
          one, which codegen keeps) */

@@ -16857,7 +16857,17 @@ void emit_stmt(Compiler *c, int id, Buf *b, int indent) {
   g_conv.hold = NULL;
   int sv_void = g_rw_void_site;
   if (g_rw_on) { rw_label_stmt(c, id, b); g_rw_void_site = id; }
+  size_t at = b->len;
   emit_stmt_held(c, id, b, indent);
+  /* (in a transformed function, a statement with no site label of its own whose text roots a temp with a cleanup
+     -- SP_GC_ROOT -- keeps it in braces: a later site's label in the same block would be in its scope, and the
+     rewind's goto may not jump past its initialization) */
+  if (g_rw_on && b->len > at) {
+    const char *t = b->p + at; size_t tl = b->len - at;
+    int roots = memmem(t, tl, "SP_GC_ROOT", 10) != NULL;
+    int labels = memmem(t, tl, "_sp_rs", 6) != NULL || memmem(t, tl, "_sp_rg", 6) != NULL;
+    if (roots && !labels) { buf_insert_at(b, at, "  {\n"); buf_puts(b, "  }\n"); }
+  }
   g_rw_void_site = sv_void;
   g_conv.hold = sv_hold;
 }
