@@ -110,8 +110,15 @@ endif
 FX_EXE = .exe
 FX_PLATFORM_CFLAGS = -I$(SPINEL)/lib/win32 -D_FILE_OFFSET_BITS=64 -DWIN32_LEAN_AND_MEAN \
          -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -mcmodel=small
-# an 8 MB main-thread stack, as Linux gives one (Windows' default is 1 MB)
-FX_PLATFORM_LIBS = -L$(SPINEL)/lib/win32 -lws2_32 -lbcrypt -lwinpthread -Wl,--stack,8388608
+# The link is static, as spinel links a program there: under the small
+# code model a reference to the data of a DLL (libffi's ffi_type_sint32)
+# has 32 bits, and the loader cannot reach the DLL with them ("32 bit
+# pseudo relocation out of range"). libcrypto.a calls into winsock, CNG,
+# GDI and the certificate store (lib/win32/overlay of the openssl
+# package). An 8 MB main-thread stack, as Linux gives one (Windows'
+# default is 1 MB).
+FX_PLATFORM_LIBS = -static -L$(SPINEL)/lib/win32 -lws2_32 -lbcrypt -lgdi32 -lcrypt32 -lwinpthread \
+         -Wl,--stack,8388608
 # The directories whose paths go into the binary, each with its Windows
 # name: spinel and the directory of Fluxpinel (only the outer one, when one
 # is in the other: a Windows name can hold the MSYS2 one, as C:/msys64/home/a
@@ -364,6 +371,13 @@ ifneq ($(HOST_OS),Darwin)
 FX_STATIC_LDFLAGS = -Wl,--exclude-libs,$(subst $(fx_space),:,$(patsubst %,lib%.a,$(FX_STATIC_NAMES)))
 endif
 FX_LINK_LIBS = $(call fx_static,$(LIBS)) $(if $(filter Linux,$(HOST_OS)),-ldl -lpthread)
+else ifeq ($(OS),Windows_NT)
+# Windows links them statically (FX_PLATFORM_LIBS): an ffi_lib of one that
+# the system does not have is not an error
+FX_STATIC_CFLAGS = -DFX_LINKED_LIBS='" ffi ssl crypto "'
+FX_STATIC_SED = cat
+FX_STATIC_LDFLAGS =
+FX_LINK_LIBS = $(LIBS)
 else
 FX_STATIC_CFLAGS =
 FX_STATIC_SED = cat
