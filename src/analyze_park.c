@@ -331,6 +331,41 @@ static int pk_container_iter(const char *nm) {
 }
 static PkSrc pk_src(PK *p, int n);
 
+
+static void pk_flow(PK *p, int v, PkSrc s);
+/* An instance variable's bucket: by its class's hierarchy (the root class below Object), so @blk of two unrelated
+   classes are apart; a module's or Object's code reads 'R' (every bucket of the name flows there) and writes 'W'
+   (which flows into every bucket of the name) */
+static int pk_ivar_var(PK *p, int node, const char *name, int write) {
+  Compiler *c = p->c;
+  int s = c->nscope[node];
+  int k = s >= 0 && s < p->ns ? c->scopes[s].class_id : -1;
+  int cm = s >= 0 && s < p->ns && c->scopes[s].is_cmethod;
+  if (k < 0 || k >= c->nclasses || k == c->toplevel_class || comp_class_is_module(c, &c->classes[k]))
+    return pk_var(p, write ? 'W' : 'R', 0, name);
+  int obj = comp_core_class(c, CORE_OBJECT);
+  for (int steps = 0; steps < c->nclasses; steps++) {
+    int up = c->classes[k].parent;
+    if (up < 0 || up == obj || up >= c->nclasses) break;
+    k = up;
+  }
+  return pk_var(p, cm ? 'J' : 'I', k, name);
+}
+/* the module buckets of each name, linked to the class buckets (pk_ivar_var) */
+static void pk_ivar_links(PK *p) {
+  for (int v = 0; v < p->nvar; v++) {
+    char kd = p->vkey[v][0];
+    if (kd != 'I' && kd != 'J') continue;
+    const char *nm = strchr(p->vkey[v], ':');
+    if (!nm) continue;
+    nm++;
+    PkSrc w = { SRC_VAR, pk_var(p, 'W', 0, nm) };
+    pk_flow(p, v, w);
+    PkSrc self = { SRC_VAR, v };
+    pk_flow(p, pk_var(p, 'R', 0, nm), self);
+  }
+}
+
 /* The procs node n's value may be */
 static PkSrc pk_src(PK *p, int n) {
   const NodeTable *nt = p->nt;
@@ -344,7 +379,7 @@ static PkSrc pk_src(PK *p, int n) {
     return bc > 0 ? pk_src(p, bs[bc - 1]) : r;
   }
   if (k == NK_LocalVariableReadNode) { r.kind = SRC_VAR; r.v = pk_var(p, 'L', c->nscope[n], nt_str(nt, n, "name")); return r; }
-  if (k == NK_InstanceVariableReadNode) { r.kind = SRC_VAR; r.v = pk_var(p, 'I', 0, nt_str(nt, n, "name")); return r; }
+  if (k == NK_InstanceVariableReadNode) { r.kind = SRC_VAR; r.v = pk_ivar_var(p, n, nt_str(nt, n, "name"), 0); return r; }
   if (k == NK_GlobalVariableReadNode) { r.kind = SRC_VAR; r.v = pk_var(p, 'G', 0, nt_str(nt, n, "name")); return r; }
   if (k == NK_ClassVariableReadNode) { r.kind = SRC_VAR; r.v = pk_var(p, 'C', 0, nt_str(nt, n, "name")); return r; }
   if (k == NK_ConstantReadNode || k == NK_ConstantPathNode) {
@@ -528,7 +563,7 @@ static void pk_procflow(PK *p) {
       }
       else if (k == NK_InstanceVariableWriteNode || k == NK_InstanceVariableOrWriteNode) {
         PkSrc s = pk_src(p, nt_ref(nt, n, "value"));
-        if (s.kind) pk_flow(p, pk_var(p, 'I', 0, nt_str(nt, n, "name")), s);
+        if (s.kind) pk_flow(p, pk_ivar_var(p, n, nt_str(nt, n, "name"), 1), s);
       }
       else if (k == NK_GlobalVariableWriteNode || k == NK_GlobalVariableOrWriteNode) {
         PkSrc s = pk_src(p, nt_ref(nt, n, "value"));
@@ -555,7 +590,7 @@ static void pk_procflow(PK *p) {
           NodeKind wk = nt_kind(nt, w);
           const char *wn = nt_str(nt, w, "name");
           if (wk == NK_LocalVariableWriteNode || wk == NK_LocalVariableOrWriteNode) target = pk_var(p, 'L', c->nscope[w], wn);
-          else if (wk == NK_InstanceVariableWriteNode || wk == NK_InstanceVariableOrWriteNode) target = pk_var(p, 'I', 0, wn);
+          else if (wk == NK_InstanceVariableWriteNode || wk == NK_InstanceVariableOrWriteNode) target = pk_ivar_var(p, w, wn, 1);
           else if (wk == NK_GlobalVariableWriteNode || wk == NK_GlobalVariableOrWriteNode) target = pk_var(p, 'G', 0, wn);
           else if (wk == NK_ClassVariableWriteNode || wk == NK_ClassVariableOrWriteNode) target = pk_var(p, 'C', 0, wn);
           else if ((wk == NK_ConstantWriteNode || wk == NK_ConstantOrWriteNode) && wn) target = pk_var(p, 'K', 0, wn);
@@ -635,6 +670,7 @@ static void pk_procflow(PK *p) {
         }
       }
     }
+    pk_ivar_links(p);
     if (!p->pf_changed) break;
   }
   if (getenv("SPINEL_PARK_DEBUG"))
@@ -1434,6 +1470,12 @@ static int pl_has_kind_except(PK *p, int n, int site, int anc_only, const int *a
 /* The statement a rewind re-issues site n from, or -1 where the transform cannot (a site in an expression with other
    effects ahead of it, in a block, under a rescue or an ensure); root: the function's body node */
 static int pl_chain_tmp[32], pl_nchain_tmp;
+/* the protected body of a region: a begin's statements, or the block body of a `loop do` call */
+static int pl_region_body(const NodeTable *nt, int r) {
+  if (nt_kind(nt, r) == NK_BeginNode) return nt_ref(nt, r, "statements");
+  int b = nt_ref(nt, r, "block");
+  return b >= 0 ? nt_ref(nt, b, "body") : -1;
+}
 static int pl_site_stmt(PK *p, int n, int root) {
   pl_nchain_tmp = 0;
   const NodeTable *nt = p->nt;
@@ -1472,6 +1514,19 @@ static int pl_site_stmt(PK *p, int n, int root) {
       continue;
     }
     if (qk == NK_DefNode || (qk == NK_BlockNode && q == root)) break;
+    /* `loop do ... end`: a rescue StopIteration region around a plain loop, its block spliced (no loop state) */
+    if (qk == NK_BlockNode && nt_ref(nt, q, "body") == y && p->blk_of[q] < 0) {
+      int lc = p->par[q];
+      const char *ln = lc >= 0 && nt_kind(nt, lc) == NK_CallNode ? nt_str(nt, lc, "name") : NULL;
+      int lp = lc >= 0 ? p->par[lc] : -1;
+      if (ln && sp_streq(ln, "loop") && nt_ref(nt, lc, "receiver") < 0 && nt_ref(nt, lc, "arguments") < 0 &&
+          pk_targets(p, lc) == 0 && lp >= 0 && nt_kind(nt, lp) == NK_StatementsNode && nrev < 32) {
+        rev[nrev++] = lc;
+        y = lc; q = lp;   /* (on from the loop call, a statement) */
+        if (q == root) break;
+        continue;
+      }
+    }
     return -1;
   }
   for (int i = nrev - 1; i >= 0; i--) pl_chain_tmp[pl_nchain_tmp++] = rev[i];
@@ -1563,8 +1618,8 @@ void an_park_plan(Compiler *c) {
       }
       if (v < p.ns) {
         const Scope *m = &c->scopes[v];
-        if (m->env_host || m->is_proc_form || m->is_lowered_yield || m->entry != ENTRY_NONE || m->versioned || m->is_ext_entry ||
-            scope_creates_returning_proc(c, v)) { why = "a method the transform does not handle yet (a proc form, an env, a proc-return frame, a version)"; why_at = m->def_node; break; }
+        if (m->env_host || m->is_proc_form || m->is_lowered_yield || m->entry != ENTRY_NONE || m->is_ext_entry ||
+            scope_creates_returning_proc(c, v)) { why = "a method the transform does not handle yet (a proc form, an env, a proc-return frame, a run-time version entry)"; why_at = m->def_node; break; }
       }
       cand[v] = 1;
     }
@@ -1608,7 +1663,7 @@ void an_park_plan(Compiler *c) {
         if (tn[n] && !pl_nchain[n]) {
           pl_chain[n] = tchain[n]; pl_nchain[n] = tn[n]; tchain[n] = NULL; tn[n] = 0;
           for (int i = 0; i < pl_nchain[n]; i++) {
-            int bg = pl_chain[n][i], bs = nt_ref(p.nt, bg, "statements");
+            int bg = pl_chain[n][i], bs = pl_region_body(p.nt, bg);
             pl_is_region[bg] = 1;
             if (bs >= 0) pl_region_of_body[bs] = bg + 1;
           }
