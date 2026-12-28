@@ -11218,6 +11218,7 @@ int g_rw_void_site = -1;
 static unsigned char g_rw_wrapped[512], g_rw_labelled[512];
 static int g_rw_site_node[512];
 static int g_rw_disp[64], g_rw_ndisp;   /* the regions whose dispatch this function emitted */
+static int g_rw_rgl[64], g_rw_nrgl;     /* ...and whose label it emitted (once each) */
 static int g_rw_max;
 static char **g_rw_var; static unsigned char *g_rw_kind; static int g_rw_nvar, g_rw_cvar;
 static size_t g_rw_cases_at;
@@ -11259,14 +11260,14 @@ static void rw_kinds_scan(const char *t, size_t len) {
     }
 }
 /* a transformed function emitted while another is (a Fiber.new or a proc in its body): the outer one's state waits */
-typedef struct { int on, void_site, max, nvar, cvar, ndisp; int disp[64]; unsigned char wrapped[512], labelled[512]; int site_node[512];
+typedef struct { int on, void_site, max, nvar, cvar, ndisp, nrgl; int disp[64], rgl[64]; unsigned char wrapped[512], labelled[512]; int site_node[512];
                  char **var; unsigned char *kind; size_t cases_at; const char *fname; } RwSaved;
 static RwSaved *g_rw_stack; static int g_rw_depth, g_rw_cap;
 static void rw_push(void) {
   if (g_rw_depth == g_rw_cap) { g_rw_cap = g_rw_cap ? g_rw_cap * 2 : 4; g_rw_stack = sp_xrealloc(g_rw_stack, sizeof(RwSaved) * (size_t)g_rw_cap); }
   RwSaved *x = &g_rw_stack[g_rw_depth++];
   x->on = g_rw_on; x->void_site = g_rw_void_site; x->max = g_rw_max; x->nvar = g_rw_nvar; x->cvar = g_rw_cvar;
-  x->ndisp = g_rw_ndisp; memcpy(x->disp, g_rw_disp, sizeof g_rw_disp);
+  x->ndisp = g_rw_ndisp; memcpy(x->disp, g_rw_disp, sizeof g_rw_disp); x->nrgl = g_rw_nrgl; memcpy(x->rgl, g_rw_rgl, sizeof g_rw_rgl);
   memcpy(x->wrapped, g_rw_wrapped, sizeof g_rw_wrapped); memcpy(x->labelled, g_rw_labelled, sizeof g_rw_labelled);
   memcpy(x->site_node, g_rw_site_node, sizeof g_rw_site_node);
   x->var = g_rw_var; x->kind = g_rw_kind; x->cases_at = g_rw_cases_at; x->fname = g_rw_fname;
@@ -11277,14 +11278,14 @@ static void rw_pop(void) {
   free(g_rw_var); free(g_rw_kind);
   RwSaved *x = &g_rw_stack[--g_rw_depth];
   g_rw_on = x->on; g_rw_void_site = x->void_site; g_rw_max = x->max; g_rw_nvar = x->nvar; g_rw_cvar = x->cvar;
-  g_rw_ndisp = x->ndisp; memcpy(g_rw_disp, x->disp, sizeof g_rw_disp);
+  g_rw_ndisp = x->ndisp; memcpy(g_rw_disp, x->disp, sizeof g_rw_disp); g_rw_nrgl = x->nrgl; memcpy(g_rw_rgl, x->rgl, sizeof g_rw_rgl);
   memcpy(g_rw_wrapped, x->wrapped, sizeof g_rw_wrapped); memcpy(g_rw_labelled, x->labelled, sizeof g_rw_labelled);
   memcpy(g_rw_site_node, x->site_node, sizeof g_rw_site_node);
   g_rw_var = x->var; g_rw_kind = x->kind; g_rw_cases_at = x->cases_at; g_rw_fname = x->fname;
 }
 static void rw_begin(Buf *b, const char *fname, const char *sig, size_t siglen, size_t pro_off, int with_self) {
   rw_push();
-  g_rw_on = 1; g_rw_max = 0; g_rw_void_site = -1; g_rw_fname = fname; g_rw_ndisp = 0;
+  g_rw_on = 1; g_rw_max = 0; g_rw_void_site = -1; g_rw_fname = fname; g_rw_ndisp = 0; g_rw_nrgl = 0;
   memset(g_rw_wrapped, 0, sizeof g_rw_wrapped); memset(g_rw_labelled, 0, sizeof g_rw_labelled);
   if (sig) rw_vars_scan(sig, siglen, with_self);
   rw_vars_scan(b->p + pro_off, b->len - pro_off, with_self);
@@ -11351,7 +11352,11 @@ static void rw_end(Compiler *c, Buf *b, const char *ret_stmt, int def_node) {
 }
 /* (codegen_stmt.c) a statement a site's call is re-issued from */
 void rw_label_stmt(Compiler *c, int id, Buf *b) {
-  if (park_is_region(c, id)) buf_printf(b, "  _sp_rg%d: ;\n", id);
+  if (park_is_region(c, id)) {
+    int seen = 0;
+    for (int j = 0; j < g_rw_nrgl; j++) if (g_rw_rgl[j] == id) seen = 1;
+    if (!seen && g_rw_nrgl < 64) { g_rw_rgl[g_rw_nrgl++] = id; buf_printf(b, "  _sp_rg%d: ;\n", id); }
+  }
   int k = park_stmt_label(c, id);
   if (!k || k >= (int)sizeof g_rw_labelled || g_rw_labelled[k]) return;
   g_rw_labelled[k] = 1;
