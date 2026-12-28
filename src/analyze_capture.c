@@ -1725,6 +1725,11 @@ void mark_proc_captures(Compiler *c) {
            the body while its writes are done before the body is made, and
            shares the cell once a write may run after that. A kind with no
            cell of its own (repr_cell_capturable) is copied in both cases. */
+        /* (--stackless-fibers: a method's block, a Proc nothing writes, is copied into a fiber body: the Proc is
+           the one object either way, and a cell would be one more for each call) */
+        if (g_stackless_fibers && fib_create && lv->type == TY_PROC && nwn == 0 && lv->owner >= 0 &&
+            lv->owner < c->nscopes && c->scopes[lv->owner].blk_param && sp_streq(c->scopes[lv->owner].blk_param, nm))
+          continue;
         if (fib_create && lv->type != TY_INT && lv->type != TY_BOOL &&
             lv->type != TY_FLOAT && lv->type != TY_POLY && !heap_ptr) {
           int late = 0;

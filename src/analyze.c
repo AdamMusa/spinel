@@ -64300,6 +64300,44 @@ static NtWalkAction reads_implicit_block(const NodeTable *nt, int id, int depth,
   (void)depth; (void)ud;
   return an_reads_implicit_block(nt, id) ? NT_WALK_STOP : NT_WALK_CONTINUE;
 }
+/* --stackless-fibers: are all of def d's yields inside Fiber.new blocks of its own (`Fiber.new { yield }`)? Its block
+   parameter is then only a value the fibers' captures hold (a Proc, by pointer: no cell to share) */
+static int yblk_only_in_fibers_walk(const NodeTable *nt, int n, int in_fiber, int depth) {
+  if (n < 0 || depth > 400) return 1;
+  NodeKind k = nt_kind(nt, n);
+  if (k == NK_DefNode) return 1;
+  if (k == NK_YieldNode && !in_fiber) return 0;
+  if (k == NK_BlockArgumentNode || k == NK_ForwardingArgumentsNode || k == NK_ForwardingSuperNode) return 0;
+  if (k == NK_CallNode) {
+    const char *cn = nt_str(nt, n, "name");
+    if (cn && (sp_streq(cn, "block_given?") || sp_streq(cn, "binding") || sp_streq(cn, "proc") || sp_streq(cn, "lambda"))) return 0;
+    int blk = nt_ref(nt, n, "block"), rcv = nt_ref(nt, n, "receiver");
+    int fib = cn && sp_streq(cn, "new") && rcv >= 0 && nt_kind(nt, rcv) == NK_ConstantReadNode && sp_streq(nt_str(nt, rcv, "name"), "Fiber");
+    int ch;
+    for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); )
+      if (!yblk_only_in_fibers_walk(nt, ch, in_fiber || (fib && ch == blk), depth + 1)) return 0;
+    return 1;
+  }
+  if ((k == NK_BlockNode || k == NK_LambdaNode) && !in_fiber) {
+    /* (a yield in another closure: that one may outlive the call) */
+    int ch;
+    for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); )
+      if (!yblk_only_in_fibers_walk(nt, ch, 0, depth + 1)) return 0;
+    return 1;
+  }
+  int ch;
+  for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); )
+    if (!yblk_only_in_fibers_walk(nt, ch, in_fiber, depth + 1)) return 0;
+  return 1;
+}
+static int yblk_only_in_fibers(Compiler *c, const Scope *m) {
+  if (!g_stackless_fibers || m->def_node < 0) return 0;
+  const NodeTable *nt = c->nt;
+  int body = nt_ref(nt, m->def_node, "body");
+  if (body < 0) return 0;
+  /* (one yield at least, in a fiber) */
+  return yblk_only_in_fibers_walk(nt, body, 0, 0);
+}
 
 /* The lowering of yielding methods into functions taking their block as a
    proc, out of an_phase_procs so it can run again once the types it reads
@@ -64462,7 +64500,8 @@ static int an_lower_yielders(Compiler *c) {
     if (yblk) {
       lv_set_type(yblk, TY_PROC);
       yblk->is_param = 1;
-      { yblk->is_cell = 1; comp_touch_scope(yblk->owner); }
+      /* (one only fibers of its own yield to: their captures hold the Proc itself) */
+      if (!yblk_only_in_fibers(c, m)) { yblk->is_cell = 1; comp_touch_scope(yblk->owner); }
     }
     lowered_recursive_yield = 1;
     again_ret = 1;
@@ -64550,7 +64589,7 @@ static void an_phase_procs(Compiler *c) {
     scope_set_ret(m, is_struct ? ty_object(m->class_id) : TY_POLY);
     m->blk_param = sp_xstrdup("__yblk__");
     LocalVar *yblk = scope_local_intern(m, "__yblk__");
-    if (yblk) { lv_set_type(yblk, TY_PROC); yblk->is_param = 1; { yblk->is_cell = 1; comp_touch_scope(yblk->owner); } }
+    if (yblk) { lv_set_type(yblk, TY_PROC); yblk->is_param = 1; if (!yblk_only_in_fibers(c, m)) { yblk->is_cell = 1; comp_touch_scope(yblk->owner); } }
   }
 
   /* mark locals captured by escaping procs (they need heap cells) */
