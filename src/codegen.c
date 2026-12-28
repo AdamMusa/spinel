@@ -20185,6 +20185,7 @@ static void emit_inspect_ivar_value(Compiler *c, TyKind t, const char *expr, con
     buf_printf(b, "(%s ? sp_ObjPtrArray_inspect(%s, %d) : \"nil\")", expr, expr, obj_array_inspect_cls(c, t));
   else if (t == TY_INT_ARRAY_ARRAY) buf_printf(b, "(%s ? sp_IntArrayPtrArray_inspect(%s) : \"nil\")", expr, expr);
   else if (t == TY_FLOAT_ARRAY_ARRAY) buf_printf(b, "(%s ? sp_FloatArrayPtrArray_inspect(%s) : \"nil\")", expr, expr);
+  else if (t == TY_FIBER_ARRAY) buf_printf(b, "sp_poly_inspect(sp_box_ptr_array_k(%s, SP_PTR_ELEM_FIBER, -1))", expr);
   else if (ty_is_array(t) && t != TY_POLY_ARRAY && array_kind(t))
     buf_printf(b, "(%s ? sp_%sArray_inspect(%s) : \"nil\")", expr, array_kind(t), expr);
   else if (t == TY_POLY_ARRAY) buf_printf(b, "(%s ? sp_PolyArray_inspect(%s) : \"nil\")", expr, expr);

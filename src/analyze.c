@@ -23289,6 +23289,10 @@ static void oa_uf_union(OAS *sl, int a, int b) {
    row joins it to this, and the component stays the boxed table. */
 #define OA_CLS_PIA (-1002)
 #define OA_CLS_IS_ROW(x) (OA_CLS_IS_NESTED(x) || (x) == OA_CLS_PIA)
+/* Fibers: a pointer array of sp_Fiber * (TY_FIBER_ARRAY), nil a NULL slot as in an object array. Its emitter is the
+   nested tables' (bare pointers: index, []=, push, length, first, last, clear), so it narrows on their terms */
+#define OA_CLS_FIB (-1003)
+#define OA_CLS_IS_KIND(x) (OA_CLS_IS_ROW(x) || (x) == OA_CLS_FIB)
 /* What a boxed value's class facts say of the class of a pointer array it
    is put in: the one class of the program's it is an instance of, -2 for a
    value that is no object of the program or is one of several classes, and
@@ -23317,6 +23321,7 @@ static int oa_obj_class_of(Compiler *c, int node) {
      in the object (#7449) */
   if (comp_ty_ary_root(c, t) >= 0) return -2;
   if (ty_is_object(t)) return ty_object_class(t);
+  if (t == TY_FIBER) return OA_CLS_FIB;
   /* a new Array boxed as the general Array (box_lift_arr) */
   int boxed = node >= 0 ? nt_paren_single(c->nt, node) : node;
   if (c->box_lift_arr && boxed >= 0 && boxed < c->node_cap && c->box_lift_arr[boxed]) return -2;
@@ -27356,7 +27361,7 @@ static void oa_classify_value(Compiler *c, OAS *sl, int n, const int *read_slot,
       /* (a boxed row ends nothing: a foreign row after it is still the conflict) */
       if (ec == -1 && oa_boxed_row(c, el[e])) continue;
       /* a foreign row is the conflict the seed check reports, whatever rows came before it */
-      if (ec < 0 && !OA_CLS_IS_ROW(ec)) { if (ec == -2 && ek != NK_SplatNode) sl[S].cls = -2; sl[S].alive = 0; break; }
+      if (ec < 0 && !OA_CLS_IS_KIND(ec)) { if (ec == -2 && ek != NK_SplatNode) sl[S].cls = -2; sl[S].alive = 0; break; }
       sl[S].cls = oa_cls_join(sl[S].cls, ec);
     }
     return;
@@ -27429,7 +27434,7 @@ static void oa_classify_value(Compiler *c, OAS *sl, int n, const int *read_slot,
     else if (crecv >= 0 && nt_kind(nt, crecv) == NK_ConstantReadNode &&
              is_array_new(nt_str(nt, crecv, "name"), cn) && nt_ref(nt, v, "block") < 0 && can == 2) {
       int ec = oa_elem_evidence(c, sl, S, nt_arr(nt, cargs, "arguments", &can)[1], read_slot);
-      if (ec < 0 && !OA_CLS_IS_ROW(ec)) sl[S].alive = 0;
+      if (ec < 0 && !OA_CLS_IS_KIND(ec)) sl[S].alive = 0;
       else sl[S].cls = oa_cls_join(sl[S].cls, ec);
     }
     /* `t = Array.new(n) { <int array> }`: the generator block's value is the
@@ -27467,7 +27472,7 @@ static void oa_classify_value(Compiler *c, OAS *sl, int n, const int *read_slot,
       if (nn == 0 && gs && gn > 0 && is_empty_array_literal(nt, gs[gn - 1], c->node_cap) &&
           !ty_is_ptr_array(infer_type(c, gs[gn - 1])) &&
           infer_type(c, gs[gn - 1]) != TY_INT_ARRAY && infer_type(c, gs[gn - 1]) != TY_FLOAT_ARRAY) { }
-      else if (ec < 0 && !OA_CLS_IS_ROW(ec)) sl[S].alive = 0;
+      else if (ec < 0 && !OA_CLS_IS_KIND(ec)) sl[S].alive = 0;
       else sl[S].cls = oa_cls_join(sl[S].cls, ec);
     }
     /* `raw = idx.map { |k| cols[k] }`: the mapped table's rows ARE the other
@@ -28844,7 +28849,7 @@ static int oa_component_narrows(Compiler *c, const OAS *s) {
      is unboxed with a class check, but a row is taken as a bare pointer,
      and a boxed poly array read back through the table as an
      sp_IntArray * printed garbage and crashed. */
-  if (OA_CLS_IS_NESTED(s->cls)) return !(s->needs_cmp || s->removes || s->poly_elem);
+  if (OA_CLS_IS_NESTED(s->cls) || s->cls == OA_CLS_FIB) return !(s->needs_cmp || s->removes || s->poly_elem);
   /* a component using no-block sort/min/max narrows only when the element
      class can actually compare (has `<=>` in its chain); otherwise it stays
      poly, where the boxed comparator raises the CRuby ArgumentError. */
@@ -31914,7 +31919,7 @@ static int oa_apply_slots(Compiler *c, OAS *sl, int n) {
     TyKind ty = TY_UNKNOWN;
     if (oa_component_narrows(c, root))
       ty = root->cls == OA_CLS_IA ? TY_INT_ARRAY_ARRAY :
-           root->cls == OA_CLS_FA ? TY_FLOAT_ARRAY_ARRAY : ty_obj_array(root->cls);
+           root->cls == OA_CLS_FA ? TY_FLOAT_ARRAY_ARRAY : root->cls == OA_CLS_FIB ? TY_FIBER_ARRAY : ty_obj_array(root->cls);
     oa_pin_slot(c, &sl[i], ty);
     oa_stamp_inputs(c, root, i, ty);
   }
