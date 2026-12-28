@@ -11274,6 +11274,7 @@ static void rw_push(void) {
   g_rw_var = NULL; g_rw_kind = NULL; g_rw_nvar = g_rw_cvar = 0;
 }
 static void rw_pop(void) {
+  free((char *)g_rw_fname);
   for (int i = 0; i < g_rw_nvar; i++) free(g_rw_var[i]);
   free(g_rw_var); free(g_rw_kind);
   RwSaved *x = &g_rw_stack[--g_rw_depth];
@@ -11285,7 +11286,8 @@ static void rw_pop(void) {
 }
 static void rw_begin(Buf *b, const char *fname, const char *sig, size_t siglen, size_t pro_off, int with_self) {
   rw_push();
-  g_rw_on = 1; g_rw_max = 0; g_rw_void_site = -1; g_rw_fname = fname; g_rw_ndisp = 0; g_rw_nrgl = 0;
+  /* (a copy: mc_method's names are a ring's slots, written over by the time rw_end names the descriptor) */
+  g_rw_on = 1; g_rw_max = 0; g_rw_void_site = -1; g_rw_fname = sp_xstrdup(fname ? fname : "?"); g_rw_ndisp = 0; g_rw_nrgl = 0;
   memset(g_rw_wrapped, 0, sizeof g_rw_wrapped); memset(g_rw_labelled, 0, sizeof g_rw_labelled);
   if (sig) rw_vars_scan(sig, siglen, with_self);
   rw_vars_scan(b->p + pro_off, b->len - pro_off, with_self);
