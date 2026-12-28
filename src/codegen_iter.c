@@ -748,6 +748,11 @@ int emit_inline_call_x(Compiler *c, int id, Buf *b, int indent, int as_expr) {
   }
   Scope *m = &c->scopes[mi];
   if (!m->yields) return 0;
+  /* (--stackless-fibers: a call whose block may park runs the proc-form clone, a frame a rewind re-enters) */
+  if (nt_int(nt, id, "park_pf", 0)) {
+    int pf = scope_proc_form_of(c, mi);
+    if (pf >= 0 && proc_form_live(c, pf)) return 0;
+  }
   if (reopen_self_defaults(c, mi) && !repr_self_handle(c, mi)) return 0;
   /* A block parameter a block of the body captures as a proc (`def m(&b) =
      list.map { |x| b.call(x) }` where map runs a real proc) needs a cell the

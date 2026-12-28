@@ -37987,9 +37987,22 @@ static int pf_super_named(Compiler *c, const Scope *m) {
   return 0;
 }
 
+/* --stackless-fibers: does a call whose block may park (park_pf, desugar_park_hoist) name it? It runs the clone. The
+   names, collected once for a run of make_yield_proc_forms */
+static ANameHash *g_pf_park_names;
+static int pf_park_named(Compiler *c, const char *name) {
+  (void)c;
+  return g_stackless_fibers && name && g_pf_park_names && anh_has(g_pf_park_names, name);
+}
 int make_yield_proc_forms(Compiler *c) {
   mtab_enter(c);   /* (construction: the definers read the tables they put methods in) */
   NodeTable *nt = (NodeTable *)c->nt;
+  ANameHash park_names; memset(&park_names, 0, sizeof park_names);
+  if (g_stackless_fibers) {
+    NT_FOREACH_KIND(nt, NK_CallNode, pid)
+      if (nt_int(nt, pid, "park_pf", 0) && nt_str(nt, pid, "name")) anh_add(&park_names, nt_str(nt, pid, "name"));
+    g_pf_park_names = &park_names;
+  }
   int made = 0, n0 = c->nscopes;
   mark_ctor_cycles(c);
   char *init_versions = pf_init_versions(c, n0);
@@ -38024,7 +38037,7 @@ int make_yield_proc_forms(Compiler *c) {
     if (src->class_id < 0) {
       /* (or for a `&b` a block of the body reads, blk_captured below: a call cannot splice it) */
       if (src->is_cmethod || !src->name ||
-          !(top_bound || pf_method_obj(c, src->name) ||
+          !(top_bound || pf_method_obj(c, src->name) || pf_park_named(c, src->name) ||
             (src->blk_param && src->blk_param[0] && src->body >= 0 && pf_block_reads_name(nt, src->body, src->blk_param, 0))))
         continue;
     }
@@ -38093,7 +38106,7 @@ int make_yield_proc_forms(Compiler *c) {
                        case_eqq || init_version || entry_arm || top_bound ||
                        pf_wanted(c, bsym ? bsym : comp_scope_user_name(src), src) || pf_alias_wanted(c, src) ||
                        pf_in_class_dispatch(c, src) || (src->ctor_cycle && ctor_graph_init(c, s)) ||
-                       pf_cmethod_super_wanted(c, s);
+                       pf_cmethod_super_wanted(c, s) || pf_park_named(c, src->name);
     if (!other_caller && !blk_captured) continue;
     /* (a clone the settle may leave unwritten: one for blk_captured alone, of a method nothing else reaches it from) */
     int keep_clone = other_caller || !pf_blk_cell_only_ok(c, src);
@@ -38228,6 +38241,8 @@ int make_yield_proc_forms(Compiler *c) {
   pf_names_free(&names);
   g_pf_names = NULL;
   mtab_leave(c);
+  if (g_pf_park_names == &park_names) g_pf_park_names = NULL;
+  anh_free(&park_names);
   return made;
 }
 

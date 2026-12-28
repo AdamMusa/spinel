@@ -4325,7 +4325,7 @@ int proc_body_has_yield(Compiler *c, int id);
 int proc_body_calls_block(Compiler *c, int id);   /* a yield, or a call of the method's own &blk */
 int scope_creates_returning_proc(Compiler *c, int si);
 /* --stackless-fibers: the transform of a function (codegen.c) */
-extern int g_rw_on, g_rw_void_site;
+extern int g_rw_on, g_rw_void_site, g_rw_inside;
 void rw_label_stmt(Compiler *c, int id, Buf *b);
 void rw_region_dispatch(Compiler *c, int body, Buf *b);
 int rw_wrap_begin(Compiler *c, int id, Buf *b);

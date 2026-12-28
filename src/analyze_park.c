@@ -435,7 +435,8 @@ static int pk_targets_raw(PK *p, int n);
    the block lifted (emit_inline_call_x): those clones are the targets. */
 static int pk_targets(PK *p, int n) {
   int cnt = pk_targets_raw(p, n);
-  if (cnt > 1 && nt_kind(p->nt, n) == NK_CallNode && nt_ref(p->nt, n, "block") >= 0)
+
+  if ((cnt > 1 || nt_int(p->nt, n, "park_pf", 0)) && nt_kind(p->nt, n) == NK_CallNode && nt_ref(p->nt, n, "block") >= 0)
     for (int i = 0; i < cnt; i++) {
       const Scope *m = &p->c->scopes[p->tbuf[i]];
       int pc = pk_scope_is_fn(p->c, p->tbuf[i]) ? -1 : comp_scope_pf_clone(p->c, m);
@@ -1490,7 +1491,19 @@ static int pl_region_body(const NodeTable *nt, int r) {
 static int pl_site_stmt(PK *p, int n, int root) {
   pl_nchain_tmp = 0;
   const NodeTable *nt = p->nt;
-  if (nt_ref(nt, n, "block") >= 0) return -1;
+  {
+    int bk = nt_ref(nt, n, "block");
+    /* (a block literal is made again by a re-issue, with new cells: refused; `&x` of a plain read passes the same
+       Proc again -- desugar_park_hoist makes a literal one so) */
+    if (bk >= 0 && !(nt_kind(nt, bk) == NK_BlockArgumentNode && pl_pure(nt, nt_ref(nt, bk, "expression")) &&
+                     nt_ref(nt, bk, "expression") >= 0)) return -1;
+    /* (nor one whose target the C splices into the caller: its yields are no sites of their own there; a park_pf call
+       runs the clone instead, pk_targets) */
+    if (bk >= 0) {
+      int cnt = pk_targets(p, n);
+      for (int t = 0; t < cnt; t++) if (p->tbuf[t] >= 0 && p->tbuf[t] < p->ns && !pk_scope_is_fn(p->c, p->tbuf[t])) return -1;
+    }
+  }
   /* (a receiver or an argument that is not a plain read is moved ahead of the statement into a temp by
      desugar_park_hoist, where the call can park: one left here the transform cannot re-issue) */
   if (!pl_pure(nt, nt_ref(nt, n, "receiver"))) return -1;
@@ -1546,6 +1559,17 @@ static int pl_site_stmt(PK *p, int n, int root) {
   return stmt;
 }
 
+/* a proc-form clone the transform keeps a record of: one a call whose block may park runs (park_pf) */
+static int pl_pf_ok(Compiler *c, int s) {
+  if (!g_stackless_fibers) return 0;
+  int src = -1;
+  for (int i = 0; i < c->nscopes; i++) if (comp_scope_pf_clone(c, &c->scopes[i]) == s) { src = i; break; }
+  if (src < 0 || !c->scopes[src].name) return 0;
+  const NodeTable *nt = c->nt;
+  NT_FOREACH_KIND(nt, NK_CallNode, id)
+    if (nt_int(nt, id, "park_pf", 0) && sp_streq(nt_str(nt, id, "name"), c->scopes[src].name)) return 1;
+  return 0;
+}
 void an_park_plan(Compiler *c) {
   if (!g_stackless_fibers) return;
   PK p;
@@ -1660,7 +1684,7 @@ void an_park_plan(Compiler *c) {
         /* a run-time version entry only picks the version the cells name, calls it and returns what it answers:
            an unwind passes through it, and a rewind re-issues it into the same version (not transformed) */
         if (m->entry != ENTRY_NONE) continue;
-        const char *mw = m->env_host ? "a define_method body (an env)" : m->is_proc_form ? "a proc form" :
+        const char *mw = m->env_host ? "a define_method body (an env)" : m->is_proc_form && !pl_pf_ok(c, v) ? "a proc form" :
                          m->is_lowered_yield ? "a lowered yield" : m->entry != ENTRY_NONE ? "a run-time version entry" :
                          m->is_ext_entry ? "an external entry" : scope_creates_returning_proc(c, v) ? "a method with a proc-return frame" : NULL;
         if (mw) { static char wb[160]; snprintf(wb, sizeof wb, "a method the transform does not handle yet: %s", mw); why = wb; why_at = m->def_node; break; }
@@ -1680,6 +1704,13 @@ void an_park_plan(Compiler *c) {
       if (body >= 0 && o >= p.ns && nt_kind(p.nt, body) != NK_StatementsNode) { why = "a block whose body is not a statement list"; why_at = n; break; }
       int st = pl_site_stmt(&p, n, body);
       if (st < 0) { why = "a site the transform cannot re-issue (inside an expression with other calls, a block, or a rescue)"; why_at = n; break; }
+      /* a call that hands its block on: the block's park unwinds through every method the call runs, which must keep a
+         record too (where the park reaches it only through that block, the graph may not say so) */
+      if (nt_kind(p.nt, n) == NK_CallNode && nt_ref(p.nt, n, "block") >= 0) {
+        int cnt = pk_targets(&p, n), bad = 0;
+        for (int t = 0; t < cnt && !bad; t++) if (p.tbuf[t] >= 0 && p.tbuf[t] < p.ns && !cand[p.tbuf[t]]) bad = 1;
+        if (bad) { why = "a call that hands its block to a method the transform does not keep a record of"; why_at = n; break; }
+      }
       if (site_of[st]) { why = "two sites in one statement"; why_at = n; break; }
       site_of[st] = n + 1;
       free(tchain[n]); tn[n] = pl_nchain_tmp; tchain[n] = NULL;
@@ -2177,6 +2208,44 @@ static int ph_case_chain(Compiler *c, NodeTable *nt, ANameHash *names, int cs, i
   nt_node_set_ref(nt, cs, "predicate", -1);
   return next;
 }
+/* a break that leaves the block itself (not one of a loop inside it) */
+static int ph_own_break(const NodeTable *nt, int n, int depth) {
+  if (n < 0 || depth > 400) return 0;
+  NodeKind k = nt_kind(nt, n);
+  if (k == NK_BreakNode) return 1;
+  if (k == NK_WhileNode || k == NK_UntilNode || k == NK_BlockNode || k == NK_LambdaNode || k == NK_DefNode) return 0;
+  int ch;
+  for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); ) if (ph_own_break(nt, ch, depth + 1)) return 1;
+  return 0;
+}
+/* `m(args) { |x| B }` (m may park): `t = proc { |x| B }` ahead of it, the call given `&t`. A rewind re-issues the call
+   with the same Proc, whose cells hold what B wrote, where a re-made block would have new ones. Not for a block whose
+   body breaks out of the call (a proc's break is another thing). Answers the write of t, or -1. */
+static int ph_block_out(Compiler *c, NodeTable *nt, int call, int blk_owner) {
+  int bk = nt_ref(nt, call, "block");
+  if (bk < 0 || nt_kind(nt, bk) != NK_BlockNode) return -1;
+  if (ph_own_break(nt, nt_ref(nt, bk, "body"), 0)) return -1;
+  char tn[64];
+  snprintf(tn, sizeof tn, "__ph_pb_%d", call);
+  scope_local_intern(comp_scope_of(c, call), tn);
+  int base = nt->count;
+  int pc = ast_call(nt, -1, "proc", -1), ba = nt_new_node(nt, "BlockArgumentNode");
+  if (pc < 0 || ba < 0) return -1;
+  comp_stamp_nodes_from(c, base, call);
+  nt_mark_builtin_call(nt, pc);
+  nt_node_set_ref(nt, pc, "block", bk);
+  long long ln = nt_int(nt, call, "node_line", 0), fl = nt_int(nt, call, "node_file", 0);
+  nt_node_set_int(nt, pc, "node_line", ln); nt_node_set_int(nt, pc, "node_file", fl);
+  nt_node_set_int(nt, ba, "node_line", ln); nt_node_set_int(nt, ba, "node_file", fl);
+  int w = ph_lvar(c, nt, 1, tn, pc, call, blk_owner), rd = ph_lvar(c, nt, 0, tn, -1, call, blk_owner);
+  if (w < 0 || rd < 0) return -1;
+  nt_node_set_ref(nt, ba, "expression", rd);
+  nt_node_set_ref(nt, call, "block", ba);
+  /* (the call runs its target's proc-form clone, not a splice of it: a rewind re-issues the call into the clone's
+     frame, where a splice has no frame of its own to re-enter) */
+  nt_node_set_int(nt, call, "park_pf", 1);
+  return w;
+}
 /* one StatementsNode's park sites, one round: a statement's call that may park has its operands that are not plain
    reads moved into temps ahead of it (a rewind re-issues the call: they must not run again); a statement's call that
    does not park but has an operand that may, the operands up to the last such moved likewise (then a statement of
@@ -2307,8 +2376,25 @@ static int ph_stmts(Compiler *c, NodeTable *nt, ANameHash *names, int st, int bl
       const int *rv = ra >= 0 ? nt_arr(nt, ra, "arguments", &rc) : NULL;
       if (rc == 1 && ph_operand_holder(nt, rv[0])) call = rv[0];
     }
+    /* a call that may park with a block literal: the block made once, ahead of it */
+    if (call >= 0 && nt_kind(nt, call) == NK_CallNode && nt_ref(nt, call, "block") >= 0 &&
+        nt_kind(nt, nt_ref(nt, call, "block")) == NK_BlockNode) {
+      const char *cn = nt_str(nt, call, "name");
+      size_t cl = cn ? strlen(cn) : 0;
+      int ident = cn && cl && (cn[0] == '_' || (cn[0] >= 'a' && cn[0] <= 'z') || (cn[0] >= 'A' && cn[0] <= 'Z')) && cn[cl - 1] != '=';
+      if (ident && anh_has(names, cn) && !sp_streq(cn, "proc") && !sp_streq(cn, "lambda") && !sp_streq(cn, "new") &&
+          !sp_streq(cn, "loop")) {
+        int w = ph_block_out(c, nt, call, blk);
+        if (w >= 0) {
+          SP_VEC_ENSURE(nb, cnb, nnb + 1, 16);
+          nb[nnb++] = w;
+          changed++;
+        }
+      }
+    }
     PhOp ops[24]; int nops = 0, upto = -1;
-    if (call >= 0 && (nt_kind(nt, call) == NK_ArrayNode || nt_ref(nt, call, "block") < 0) && ph_ops(nt, call, ops, 24, &nops)) {
+    if (call >= 0 && (nt_kind(nt, call) == NK_ArrayNode || nt_ref(nt, call, "block") < 0 ||
+                      nt_kind(nt, nt_ref(nt, call, "block")) == NK_BlockArgumentNode) && ph_ops(nt, call, ops, 24, &nops)) {
       const char *nm = nt_str(nt, call, "name");
       /* (a setter, an index write or an operator parks as an operand's statement only: its value is the assigned
          one, which codegen keeps) */

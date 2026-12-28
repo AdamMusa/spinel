@@ -3859,6 +3859,14 @@ static int emit_boxed_routes(Compiler *c, int node, Buf *b);
 static void emit_boxed_by_repr(Compiler *c, int node, Buf *b);
 void emit_boxed(Compiler *c, int node, Buf *b) {
   if (b == g_pre) { emit_into_pre_line(c, emit_boxed, node); return; }
+  /* a call that may park, boxed (a yield into a poly slot): the unwind test after it, as emit_expr_mode's */
+  if (g_rw_on && node != g_rw_inside) {
+    int sv = g_rw_inside;
+    g_rw_inside = node;
+    int k = rw_wrap_begin(c, node, b);
+    if (k) { emit_boxed(c, node, b); rw_wrap_end(node, k, b); g_rw_inside = sv; return; }
+    g_rw_inside = sv;
+  }
   if (emit_const_class_call_wrap(c, node, b, emit_boxed)) return;
   if (c->n_cext_extensions && ran_first_handle(node) >= 0) {
     str_box_handle_tmp(b, ran_first_handle(node));
@@ -11214,6 +11222,7 @@ static void restore_function_handlers(EnsureCtx *saved) {
    returns. A rewind re-issues the call: its arguments are plain reads (the plan's rule), and the callee, rewinding
    too, takes its own locals back. */
 int g_rw_on;
+int g_rw_inside = -1;   /* (the node a hook is wrapping: emit_expr_mode's and emit_boxed's) */
 int g_rw_void_site = -1;
 void rw_skip_add(const char *nm);
 void rw_skip_clear(void);
@@ -11244,6 +11253,21 @@ static int rw_skipped(const char *p, size_t n) {
   for (int i = 0; i < g_rw_nskip; i++) if (strlen(g_rw_skip[i]) == n && !strncmp(g_rw_skip[i], p, n)) return 1;
   return 0;
 }
+/* the variables a text declares `const` (`T *const lv_x`): a parameter never written, which a re-issued call passes the
+   same plain read -- no record holds it (rw_skip_add) */
+static void rw_const_scan(const char *t, size_t len) {
+  for (size_t i = 0; i + 5 < len; i++) {
+    if (strncmp(t + i, "const", 5) || (i > 0 && rw_ident_char(t[i - 1])) || rw_ident_char(t[i + 5])) continue;
+    size_t j = i + 5;
+    while (j < len && (t[j] == ' ' || t[j] == '*')) j++;
+    size_t k = j;
+    while (k < len && rw_ident_char(t[k])) k++;
+    if (k - j > 3 && !strncmp(t + j, "lv_", 3) && k - j < 255) {
+      char nm[256]; memcpy(nm, t + j, k - j); nm[k - j] = 0;
+      if (!rw_skipped(nm, k - j)) rw_skip_add(nm);
+    }
+  }
+}
 /* the function's own variables in text: lv_*, _cell_*, and self where it is one */
 static void rw_vars_scan(const char *t, size_t len, int with_self) {
   for (size_t i = 0; i < len; i++) {
@@ -11252,8 +11276,9 @@ static void rw_vars_scan(const char *t, size_t len, int with_self) {
     while (j < len && rw_ident_char(t[j])) j++;
     size_t n = j - i;
     if ((n > 3 && !strncmp(t + i, "lv_", 3)) || (n > 6 && !strncmp(t + i, "_cell_", 6)) ||
-        (with_self && n == 4 && !strncmp(t + i, "self", 4)))
+        (with_self && n == 4 && !strncmp(t + i, "self", 4))) {
       if (!rw_skipped(t + i, n)) rw_var_add(t + i, n);
+    }
     if (j > i) i = j - 1;
   }
 }
@@ -11299,6 +11324,8 @@ static void rw_begin(Buf *b, const char *fname, const char *sig, size_t siglen, 
   /* (a copy: mc_method's names are a ring's slots, written over by the time rw_end names the descriptor) */
   g_rw_on = 1; g_rw_max = 0; g_rw_void_site = -1; g_rw_fname = sp_xstrdup(fname ? fname : "?"); g_rw_ndisp = 0; g_rw_nrgl = 0;
   memset(g_rw_wrapped, 0, sizeof g_rw_wrapped); memset(g_rw_labelled, 0, sizeof g_rw_labelled);
+  if (sig) rw_const_scan(sig, siglen);
+  rw_const_scan(b->p + pro_off, b->len - pro_off);
   if (sig) rw_vars_scan(sig, siglen, with_self);
   rw_vars_scan(b->p + pro_off, b->len - pro_off, with_self);
   rw_kinds_scan(b->p + pro_off, b->len - pro_off);

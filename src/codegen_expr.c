@@ -2281,13 +2281,12 @@ static int emit_promote_rat_exact(Compiler *c, int id, Buf *b) {
 static void emit_expr_mode(Compiler *c, int id, int want_o, Buf *b) {
   if (b == g_pre && g_pre) { emit_into_pre_line(c, want_o ? emit_expr_oint : emit_expr, id); return; }
   /* a call that may park, in a function --stackless-fibers transforms: the unwind test after it */
-  { static int rw_inside = -1;
-    if (g_rw_on && id != rw_inside) {
-      int sv = rw_inside;
-      rw_inside = id;
+  { if (g_rw_on && id != g_rw_inside) {
+      int sv = g_rw_inside;
+      g_rw_inside = id;
       int k = rw_wrap_begin(c, id, b);
-      if (k) { emit_expr_mode(c, id, want_o, b); rw_wrap_end(id, k, b); rw_inside = sv; return; }
-      rw_inside = sv;
+      if (k) { emit_expr_mode(c, id, want_o, b); rw_wrap_end(id, k, b); g_rw_inside = sv; return; }
+      g_rw_inside = sv;
     } }
   /* a global write defined? asks of: its value, then the flag it ran */
   { static int gvdef_inside = -1;
