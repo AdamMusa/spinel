@@ -1765,37 +1765,36 @@ void sp_mark_fiber_root_storage(void){if(sp_fiber_root.storage)sp_gc_mark(sp_fib
 /* ---- stackless fibers ------------------------------------------------------ */
 SP_TLS int sp_rw;
 SP_TLS sp_Fiber *sp_sfiber_cur, *sp_sfiber_owner;
-/* The records of an unwind, pushed from the park point up: each is the descriptor, the locals (d->size, rounded up
-   to 8) and the record's whole size at its end, so a rewind pops them back from the end. */
-static SP_TLS unsigned char *sp_rw_buf;
-static SP_TLS size_t sp_rw_len, sp_rw_cap;
-/* the parked fiber's records a rewind pops from: the frames object and the end of the part not popped yet */
-static SP_TLS unsigned char *sp_rw_frames;
-static SP_TLS size_t sp_rw_top;
 #define SP_RW_ALIGN(n) (((n) + 7u) & ~(size_t)7u)
-void *sp_rw_push(const sp_rw_desc *d) {
-  /* a record: the locals (d->size, rounded up to 8), then its descriptor, which gives a rewind its size */
-  size_t data = SP_RW_ALIGN(d->size), total = data + sizeof d;
-  if (sp_rw_len + total > sp_rw_cap) {
-    size_t nc = sp_rw_cap ? sp_rw_cap * 2 : 1024;
-    while (nc < sp_rw_len + total) nc *= 2;
-    sp_rw_buf = (unsigned char *)realloc(sp_rw_buf, nc);
-    if (!sp_rw_buf) sp_oom_die();
-    sp_rw_cap = nc;
-  }
-  unsigned char *r = sp_rw_buf + sp_rw_len;
-  memset(r, 0, data);
-  memcpy(r + data, &d, sizeof d);
-  sp_rw_len += total;
-  return r;
+/* How much the fibers of each body parked last: a fiber's first buffer is made that size, so fibers made at one
+   Fiber.new (which mostly park as deep as each other) get theirs whole at once. A small cache by body. */
+static SP_TLS struct { void (*body)(sp_Fiber *); unsigned len; } sp_rw_hint[32];
+static void sp_rw_hint_note(void (*body)(sp_Fiber *), unsigned len) {
+  unsigned h = (unsigned)(((uintptr_t)body >> 4) & 31u);
+  sp_rw_hint[h].body = body; sp_rw_hint[h].len = len;
 }
-void *sp_rw_pop(const sp_rw_desc *d) {
-  if (!sp_rw_frames || sp_rw_top < sizeof d) { fprintf(stderr, "spinel: stackless fiber: no frame to rewind into (%s)\n", d->name); abort(); }
+/* the parking fiber's buffer is full: grow it (kept for its later parks) */
+void *sp_rw_push_slow(const sp_rw_desc *d) {
+  sp_Fiber *f = sp_sfiber_cur;
+  if (!f) { fprintf(stderr, "spinel: stackless fiber: an unwind with no stackless fiber running (%s)\n", d->name); abort(); }
+  size_t total = SP_RW_ALIGN(d->size) + sizeof d;
+  size_t first = 128;
+  { unsigned h = (unsigned)(((uintptr_t)f->body >> 4) & 31u);
+    if (sp_rw_hint[h].body == f->body && sp_rw_hint[h].len >= f->sl_len + total) first = sp_rw_hint[h].len; }
+  size_t nc = f->sl_cap ? (size_t)f->sl_cap * 2 : first;
+  while (nc < f->sl_len + total) nc *= 2;
+  void *nb = realloc(f->sl_frames, nc);
+  if (!nb) sp_oom_die();
+  f->sl_frames = nb; f->sl_cap = (unsigned)nc;
+  return sp_rw_push(d);
+}
+void *sp_rw_pop_slow(const sp_rw_desc *d) {
+  sp_Fiber *f = sp_sfiber_cur;
+  if (!f || f->sl_len < sizeof d) { fprintf(stderr, "spinel: stackless fiber: no frame to rewind into (%s)\n", d->name); abort(); }
   const sp_rw_desc *rd;
-  memcpy(&rd, sp_rw_frames + sp_rw_top - sizeof rd, sizeof rd);
-  if (rd != d) { fprintf(stderr, "spinel: stackless fiber: rewind into %s found %s's frame\n", d->name, rd->name); abort(); }
-  sp_rw_top -= SP_RW_ALIGN(d->size) + sizeof d;
-  return sp_rw_frames + sp_rw_top;
+  memcpy(&rd, (unsigned char *)f->sl_frames + f->sl_len - sizeof rd, sizeof rd);
+  fprintf(stderr, "spinel: stackless fiber: rewind into %s found %s's frame\n", d->name, rd->name);
+  abort();
 }
 /* the locals one record holds that the collector traces */
 static void sp_rw_mark_record(const sp_rw_desc *d, const unsigned char *data) {
@@ -1816,8 +1815,8 @@ static void sp_rw_mark_span(const unsigned char *base, size_t len) {
     len -= total;
   }
 }
-/* an unwind in progress: its records are the only place some objects are held until the frames object is made */
-void sp_rw_mark_buffer(void) { if (sp_rw_len) sp_rw_mark_span(sp_rw_buf, sp_rw_len); }
+/* (an unwind writes into the fiber's own buffer, which its scan marks: the fiber is rooted while it runs) */
+void sp_rw_mark_buffer(void) {}
 /* a stackless fiber's frames buffer goes when the fiber does */
 static void sp_Fiber_sl_fin(void *p) { sp_Fiber *f = (sp_Fiber *)p; free(f->sl_frames); f->sl_frames = NULL; }
 
@@ -1859,11 +1858,9 @@ size_t sp_fiber_stackless_bytes(sp_Fiber *f) {
 }
 static sp_RbVal sp_sfiber_yield(sp_Fiber *f, sp_RbVal val) {
   if (sp_rw == SP_RW_REWIND) {
-    /* the end of a rewind: every frame is back where it parked */
-    if (sp_rw_top != 0) { fprintf(stderr, "spinel: stackless fiber: %zu bytes of frames left at the park point\n", sp_rw_top); abort(); }
+    /* the end of a rewind: every frame is back where it parked (the buffer stays for the next park) */
+    if (f->sl_len != 0) { fprintf(stderr, "spinel: stackless fiber: %u bytes of frames left at the park point\n", f->sl_len); abort(); }
     sp_rw = SP_RW_NORMAL;
-    sp_rw_frames = NULL;
-    f->sl_len = 0;   /* (the buffer stays for the next park) */
     return f->resumed_value;
   }
   f->yielded_value = val;
@@ -1884,7 +1881,7 @@ static sp_RbVal sp_sfiber_resume(sp_Fiber *f, sp_RbVal val) {
   jmp_buf base;
   if (setjmp(base) == 0) {
     sp_exc_arm(base);
-    if (!fresh) { sp_rw = SP_RW_REWIND; sp_rw_frames = (unsigned char *)f->sl_frames; sp_rw_top = f->sl_len; }
+    if (!fresh) sp_rw = SP_RW_REWIND;
     f->body(f);
     sp_exc_disarm();
   }
@@ -1893,24 +1890,17 @@ static sp_RbVal sp_sfiber_resume(sp_Fiber *f, sp_RbVal val) {
     const char *cls = sp_exc_cur_cls(), *msg = sp_exc_cur_msg(); void *obj = sp_exc_cur_obj();
     sp_exc_disarm();
     sp_gc_nroots = nroots;
-    sp_rw = SP_RW_NORMAL; sp_rw_len = 0; sp_rw_frames = NULL;
+    sp_rw = SP_RW_NORMAL;
     sp_sfiber_cur = prev_sf; sp_sfiber_owner = prev_owner; f->resumer = NULL; f->state = 3; f->sl_len = 0;
     free(f->sl_frames); f->sl_frames = NULL; f->sl_cap = 0;
     sp_fiber_reraise(cls, msg, obj);
   }
   sp_sfiber_cur = prev_sf; sp_sfiber_owner = prev_owner; f->resumer = NULL;
   if (sp_rw == SP_RW_UNWIND) {
-    /* parked: the records become the fiber's frames */
-    size_t len = sp_rw_len;
-    if (len > f->sl_cap) {   /* (the first park, or a deeper one: kept for the parks after) */
-      void *nb = realloc(f->sl_frames, len);
-      if (!nb) sp_oom_die();
-      f->sl_frames = nb; f->sl_cap = (unsigned)len;
-    }
-    memcpy(f->sl_frames, sp_rw_buf, len);
-    f->sl_len = (unsigned)len;
-    sp_rw_len = 0;
+    /* parked: its records are in its buffer already (trimmed to them at the first park: its later parks are
+       mostly as deep) */
     sp_rw = SP_RW_NORMAL;
+    sp_rw_hint_note(f->body, f->sl_len);
     f->state = 2;
     return f->yielded_value;
   }

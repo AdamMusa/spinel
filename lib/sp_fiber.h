@@ -10,6 +10,7 @@
 
 #include "sp_gc.h"   /* sp_RbVal */
 #include <stddef.h>
+#include <string.h>
 #include "sp_fiber_ctx.h"
 
 
@@ -135,14 +136,36 @@ enum { SP_RW_NORMAL = 0, SP_RW_UNWIND = 1, SP_RW_REWIND = 2 };
 extern SP_TLS int sp_rw;
 enum { SP_RW_KIND_PTR = 1, SP_RW_KIND_RBVAL = 2, SP_RW_KIND_STR = 3 };
 typedef struct sp_rw_desc { unsigned size; unsigned n; const unsigned *off; const unsigned char *kind; const char *name; } sp_rw_desc;
-void *sp_rw_push(const sp_rw_desc *d);
-void *sp_rw_pop(const sp_rw_desc *d);
+/* The records go straight into the parking fiber's own buffer (sl_frames, sl_cap bytes), sl_len the end of them:
+   an unwind pushes there (a record: the locals, d->size rounded up to 8, then its descriptor), a rewind pops back
+   from the end, down to 0 at the park point. */
+void *sp_rw_push_slow(const sp_rw_desc *d);
+void *sp_rw_pop_slow(const sp_rw_desc *d);
 sp_Fiber *sp_Fiber_new_stackless(void (*body)(sp_Fiber *));
 /* ...with its body's captures in its own allocation (user_data), traced by scan_in */
 sp_Fiber *sp_Fiber_new_stackless_cap(void (*body)(sp_Fiber *), size_t cap_size, void (*scan_in)(void *));
 /* The stackless fiber running now, and the fiber whose stack it runs on. sp_fiber_current stays that fiber (a whole
    sp_Fiber, which the runtime's switches and per-fiber state read); Fiber.current and Fiber.yield go by these. */
 extern SP_TLS sp_Fiber *sp_sfiber_cur, *sp_sfiber_owner;
+static inline void *sp_rw_push(const sp_rw_desc *d) {
+  sp_Fiber *f = sp_sfiber_cur;
+  size_t total = ((d->size + 7u) & ~(size_t)7u) + sizeof d;
+  if (SP_UNLIKELY(!f || f->sl_len + total > f->sl_cap)) return sp_rw_push_slow(d);
+  unsigned char *r = (unsigned char *)f->sl_frames + f->sl_len;
+  memcpy(r + total - sizeof d, &d, sizeof d);
+  f->sl_len += (unsigned)total;
+  return r;
+}
+static inline void *sp_rw_pop(const sp_rw_desc *d) {
+  sp_Fiber *f = sp_sfiber_cur;
+  size_t total = ((d->size + 7u) & ~(size_t)7u) + sizeof d;
+  const sp_rw_desc *rd;
+  if (SP_UNLIKELY(!f || f->sl_len < total)) return sp_rw_pop_slow(d);
+  memcpy(&rd, (unsigned char *)f->sl_frames + f->sl_len - sizeof rd, sizeof rd);
+  if (SP_UNLIKELY(rd != d)) return sp_rw_pop_slow(d);
+  f->sl_len -= (unsigned)total;
+  return (unsigned char *)f->sl_frames + f->sl_len;
+}
 /* bytes held by a parked stackless fiber: its record and its frames (for measurement) */
 size_t sp_fiber_stackless_bytes(sp_Fiber *f);
 
