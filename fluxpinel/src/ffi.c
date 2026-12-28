@@ -220,6 +220,9 @@ static void *fx_ptr_arg(sp_RbVal v) {
    looks for a versioned one, then in the directories of Homebrew, where
    OpenSSL is. The other names look there too, after the search of the
    system, since dlopen does not search /opt/homebrew/lib. */
+#ifdef _WIN32
+static void *fx_ffi_dlopen_note(const char *name);
+#endif
 static void fx_ffi_open(const char *lib) {
 #ifdef _WIN32
   int is_path = strchr(lib, '/') || strchr(lib, '\\') || strstr(lib, ".dll");
@@ -227,17 +230,21 @@ static void fx_ffi_open(const char *lib) {
   int is_path = strchr(lib, '/') || strstr(lib, ".so") || strstr(lib, ".dylib");
 #endif
   if (is_path) {
+#ifdef _WIN32
+    if (fx_ffi_dlopen_note(lib)) return;
+#else
     if (dlopen(lib, RTLD_NOW | RTLD_GLOBAL)) return;
+#endif
   } else {
 #ifdef _WIN32
     /* Windows: libname.dll, name.dll, or MinGW's versioned one
        (libsqlite3-0.dll, libcrypto-3-x64.dll), searched for as LoadLibrary
        searches: the directory of the binary, the system's, then PATH */
-    if (dlopen(sp_sprintf("lib%s.dll", lib), RTLD_NOW | RTLD_GLOBAL)) return;
-    if (dlopen(sp_sprintf("%s.dll", lib), RTLD_NOW | RTLD_GLOBAL)) return;
+    if (fx_ffi_dlopen_note(sp_sprintf("lib%s.dll", lib))) return;
+    if (fx_ffi_dlopen_note(sp_sprintf("%s.dll", lib))) return;
     for (int v = 0; v <= 9; v++) {
-      if (dlopen(sp_sprintf("lib%s-%d.dll", lib, v), RTLD_NOW | RTLD_GLOBAL)) return;
-      if (dlopen(sp_sprintf("lib%s-%d-x64.dll", lib, v), RTLD_NOW | RTLD_GLOBAL)) return;
+      if (fx_ffi_dlopen_note(sp_sprintf("lib%s-%d.dll", lib, v))) return;
+      if (fx_ffi_dlopen_note(sp_sprintf("lib%s-%d-x64.dll", lib, v))) return;
     }
 #elif defined(__APPLE__)
     static const char *const dirs[] = { "/opt/homebrew/lib/", "/usr/local/lib/", "/opt/homebrew/opt/openssl@3/lib/",
@@ -345,6 +352,27 @@ static void fx_ffi_source_add(const char *mod, const char *src) {
   *fx_ffi_sources_tail = s;
   fx_ffi_sources_tail = &s->next;
 }
+
+#ifdef _WIN32
+/* The DLLs ffi_lib opened, each quoted, for the link of the DLL of the
+   ffi_sources: a DLL names the library each of its functions comes from,
+   so the fragments that call one (sqlite3_open) link against it, where a
+   shared object leaves the name to whatever the process has loaded. */
+static char *fx_ffi_dlls;
+static void *fx_ffi_dlopen_note(const char *name) {
+  void *h = dlopen(name, RTLD_NOW | RTLD_GLOBAL);
+  char path[MAX_PATH];
+  DWORD n = h ? GetModuleFileNameA((HMODULE)h, path, sizeof path) : 0;
+  if (n > 0 && n < sizeof path) {
+    for (char *q = path; *q; q++) if (*q == '\\') *q = '/';
+    FxBuf b = { fx_ffi_dlls, fx_ffi_dlls ? strlen(fx_ffi_dlls) : 0, fx_ffi_dlls ? strlen(fx_ffi_dlls) + 1 : 0 };
+    fx_buf_add(&b, " ");
+    fx_buf_add_quoted(&b, path);
+    fx_ffi_dlls = b.p;
+  }
+  return h;
+}
+#endif
 
 static void fx_ffi_cflags_add(const char *flags) {
   FxBuf b = { fx_ffi_cflags, fx_ffi_cflags ? strlen(fx_ffi_cflags) : 0, fx_ffi_cflags ? strlen(fx_ffi_cflags) + 1 : 0 };
@@ -609,6 +637,7 @@ static int fx_ffi_sources_build(void) {
           fx_buf_add(&cmd, " ");
           fx_buf_add_quoted(&cmd, fx_ffi_implib);
         }
+        if (fx_ffi_dlls) fx_buf_add(&cmd, fx_ffi_dlls); /* (ld links against a DLL itself) */
         int st = fx_ffi_spawn_words(cmd.p, log);
 #else
         fx_buf_add(&cmd, " > ");
