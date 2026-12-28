@@ -144,6 +144,11 @@ static const char *fx_moved_root(void) {
   done = 1;
   const char *tail = "/" FX_ROOT_EXE;
   size_t n = strlen(fx_exe_real), k = strlen(tail);
+#ifdef _WIN32
+  /* (the copy in bin/ of a Windows tree, where a POSIX tree has a link to
+     FX_ROOT_EXE, which realpath follows) */
+  if (n > 18 && !strcmp(fx_exe_real + n - 18, "/bin/fluxpinel.exe")) tail = "/bin/fluxpinel.exe", k = 18;
+#endif
   if (n <= k || strcmp(fx_exe_real + n - k, tail)) return NULL;
   root = strndup(fx_exe_real, n - k);
   char *built = realpath(FX_ROOT, NULL);
