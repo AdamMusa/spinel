@@ -22,6 +22,7 @@
    each blocker), the functions it would transform, and their park-capable
    call sites, against the program's totals. */
 
+#include "ast_build.h"
 #include "analyze_internal.h"
 #include "builtin_names.h"
 #include "call_plan.h"
@@ -1759,9 +1760,25 @@ static ANameHash *ph_names_cur;   /* (the names of desugar_park_hoist's run, for
 static int ph_stmts(Compiler *c, NodeTable *nt, ANameHash *names, int st, int blk);
 /* a call's operands in the order Ruby evaluates them: its receiver, its arguments, a keyword hash's values (a plain
    key each); 0 where one cannot move (a splat, a block argument, forwarding, a double splat) */
-typedef struct { int holder, kind, idx; } PhOp;   /* kind 0: holder's receiver; 1: ArgumentsNode holder's idx; 2: AssocNode holder's value; 3: ArrayNode holder's element idx */
+typedef struct { int holder, kind, idx; } PhOp;   /* kind 0: holder's receiver; 1: ArgumentsNode holder's idx; 2: AssocNode holder's value; 3: ArrayNode holder's element idx; 4: StatementsNode holder's statement idx */
 static int ph_ops(const NodeTable *nt, int call, PhOp *ops, int cap, int *nops) {
   int n = 0;
+  if (nt_kind(nt, call) == NK_InterpolatedStringNode || nt_kind(nt, call) == NK_InterpolatedSymbolNode) {
+    /* (an interpolation: its embedded expressions, in order; a literal part is no operand) */
+    int pc = 0; const int *ps = nt_arr(nt, call, "parts", &pc);
+    for (int e = 0; e < pc; e++) {
+      NodeKind pk = nt_kind(nt, ps[e]);
+      if (pk == NK_StringNode) continue;
+      if (pk != NK_EmbeddedStatementsNode) return 0;
+      int es = nt_ref(nt, ps[e], "statements"), ec = 0;
+      if (es < 0) continue;
+      nt_arr(nt, es, "body", &ec);
+      if (ec != 1 || n >= cap) return 0;
+      ops[n++] = (PhOp){ es, 4, 0 };
+    }
+    *nops = n;
+    return 1;
+  }
   if (nt_kind(nt, call) == NK_ArrayNode) {   /* (an Array literal: its elements, in order) */
     int ec = 0; const int *es = nt_arr(nt, call, "elements", &ec);
     for (int e = 0; e < ec; e++) {
@@ -1795,13 +1812,13 @@ static int ph_ops(const NodeTable *nt, int call, PhOp *ops, int cap, int *nops) 
 static int ph_get(const NodeTable *nt, PhOp o) {
   if (o.kind == 0) return nt_ref(nt, o.holder, "receiver");
   if (o.kind == 2) return nt_ref(nt, o.holder, "value");
-  int ac = 0; const int *av = nt_arr(nt, o.holder, o.kind == 3 ? "elements" : "arguments", &ac);
+  int ac = 0; const int *av = nt_arr(nt, o.holder, o.kind == 3 ? "elements" : o.kind == 4 ? "body" : "arguments", &ac);
   return o.idx < ac ? av[o.idx] : -1;
 }
 static void ph_set(NodeTable *nt, PhOp o, int v) {
   if (o.kind == 0) { nt_node_set_ref(nt, o.holder, "receiver", v); return; }
   if (o.kind == 2) { nt_node_set_ref(nt, o.holder, "value", v); return; }
-  const char *key = o.kind == 3 ? "elements" : "arguments";
+  const char *key = o.kind == 3 ? "elements" : o.kind == 4 ? "body" : "arguments";
   int ac = 0; const int *av = nt_arr(nt, o.holder, key, &ac);
   int *na = sp_xmalloc(sizeof(int) * (size_t)(ac > 0 ? ac : 1));
   memcpy(na, av, sizeof(int) * (size_t)ac);
@@ -1963,6 +1980,133 @@ static int ph_rescue_out(Compiler *c, NodeTable *nt, ANameHash *names, int bg, i
   for (int i = 0; i < na; i++) (*out)[(*nout)++] = after[i];
   return 1;
 }
+/* a node whose operands ph_ops lists: a call, an Array literal, an interpolation */
+static int ph_operand_holder(const NodeTable *nt, int n) {
+  NodeKind k = n >= 0 ? nt_kind(nt, n) : NK_NONE;
+  return k == NK_CallNode || k == NK_ArrayNode || k == NK_InterpolatedStringNode || k == NK_InterpolatedSymbolNode;
+}
+/* Does a begin's body leave it some other way than by its end or an exception: return, break, next, redo, retry, a
+   throw, or a closure (which might)? Then an ensure cannot move past it. */
+static int ph_jumps(const NodeTable *nt, int n, int depth) {
+  if (n < 0 || depth > 400) return 0;
+  NodeKind k = nt_kind(nt, n);
+  if (k == NK_ReturnNode || k == NK_BreakNode || k == NK_NextNode || k == NK_RedoNode || k == NK_RetryNode ||
+      k == NK_DefNode || k == NK_BlockNode || k == NK_LambdaNode || k == NK_YieldNode) return 1;
+  if (k == NK_CallNode) {
+    const char *cn = nt_str(nt, n, "name");
+    if (cn && (sp_streq(cn, "throw") || sp_streq(cn, "exit") || sp_streq(cn, "exit!") || sp_streq(cn, "abort"))) return 1;
+  }
+  int ch;
+  for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); ) if (ph_jumps(nt, ch, depth + 1)) return 1;
+  return 0;
+}
+/* a local's read or write made for the statement like: the scope and class body of like, the block's declaration */
+static int ph_lvar(Compiler *c, NodeTable *nt, int write, const char *name, int value, int like, int blk) {
+  int base = nt->count;
+  int n = write ? ast_lvar_write(nt, name, value) : ast_lvar_read(nt, name);
+  if (n < 0) return -1;
+  comp_stamp_nodes_from(c, base, like);
+  nt_node_set_int(nt, n, "node_line", nt_int(nt, like, "node_line", 0));
+  nt_node_set_int(nt, n, "node_file", nt_int(nt, like, "node_file", 0));
+  if (blk >= 0 && (nt_kind(nt, blk) == NK_BlockNode || nt_kind(nt, blk) == NK_LambdaNode)) nt_node_set_int(nt, n, "decl", blk);
+  return n;
+}
+/* `if (or unless) <pred> then <one statement> end` for the statement like */
+static int ph_guard(Compiler *c, NodeTable *nt, int unless, int pred, int stmt, int like) {
+  int base = nt->count;
+  int st = ast_stmts(nt, &stmt, 1), g = nt_new_node(nt, unless ? "UnlessNode" : "IfNode");
+  if (st < 0 || g < 0) return -1;
+  comp_stamp_nodes_from(c, base, like);
+  nt_node_set_ref(nt, g, "predicate", pred);
+  nt_node_set_ref(nt, g, "statements", st);
+  nt_node_set_int(nt, g, "node_line", nt_int(nt, like, "node_line", 0));
+  nt_node_set_int(nt, g, "node_file", nt_int(nt, like, "node_file", 0));
+  return g;
+}
+/* the write w moved into a begin used as its value: the last statement of its body (its else's, where it has one) and
+   of each rescue clause written instead; 0 where one is empty */
+static int ph_begin_write(Compiler *c, NodeTable *nt, int w, int bg, int blk) {
+  int lists[17], nl = 0;
+  int el = nt_ref(nt, bg, "else_clause");
+  int main = el >= 0 ? nt_ref(nt, el, "statements") : nt_ref(nt, bg, "statements");
+  lists[nl++] = main;
+  for (int r = nt_ref(nt, bg, "rescue_clause"); r >= 0 && nl < 17; r = nt_ref(nt, r, "subsequent")) {
+    if (nt_kind(nt, r) != NK_RescueNode) return 0;
+    lists[nl++] = nt_ref(nt, r, "statements");
+  }
+  for (int i = 0; i < nl; i++) {
+    int bc = 0;
+    if (lists[i] < 0 || nt_kind(nt, lists[i]) != NK_StatementsNode || (nt_arr(nt, lists[i], "body", &bc), bc <= 0)) return 0;
+  }
+  for (int i = 0; i < nl; i++) {
+    int bc = 0; const int *body = nt_arr(nt, lists[i], "body", &bc);
+    int last = body[bc - 1];
+    int nw = i == 0 ? w : ph_lvar(c, nt, 1, nt_str(nt, w, "name"), last, w, blk);
+    if (nw < 0) return 0;
+    if (i == 0) nt_node_set_ref(nt, w, "value", last);
+    else nt_node_set_int(nt, nw, "depth", nt_int(nt, w, "depth", 0));
+    int *nb = sp_xmalloc(sizeof(int) * (size_t)bc);
+    memcpy(nb, nt_arr(nt, lists[i], "body", &bc), sizeof(int) * (size_t)bc);
+    nb[bc - 1] = nw;
+    nt_node_set_arr(nt, lists[i], "body", nb, bc);
+    free(nb);
+  }
+  return 1;
+}
+/* `begin B ensure E end` (B with no other way out than its end or an exception) with E that may park:
+   `x = nil; begin B rescue Exception => e; x = e end; E; raise x if x`. Appends the statements to out. */
+static int ph_ensure_out(Compiler *c, NodeTable *nt, ANameHash *names, int bg, int blk, int **out, int *nout, int *cout) {
+  int en = nt_ref(nt, bg, "ensure_clause");
+  int es = en >= 0 ? nt_ref(nt, en, "statements") : -1;
+  if (es < 0 || nt_kind(nt, es) != NK_StatementsNode || !ph_reaches(nt, es, names, 0) || ph_needs_handler(nt, es, 0) || ph_jumps(nt, es, 0)) return 0;
+  /* (the begin's other parts, which run ahead of E) */
+  if (ph_jumps(nt, nt_ref(nt, bg, "statements"), 0) || ph_jumps(nt, nt_ref(nt, bg, "rescue_clause"), 0) || ph_jumps(nt, nt_ref(nt, bg, "else_clause"), 0)) return 0;
+  char xn[64], en_[64];
+  snprintf(xn, sizeof xn, "__ph_ex_%d", bg); snprintf(en_, sizeof en_, "__ph_ee_%d", bg);
+  scope_local_intern(comp_scope_of(c, bg), xn); scope_local_intern(comp_scope_of(c, bg), en_);
+  int base = nt->count;
+  int nil0 = nt_new_node(nt, "NilNode");
+  if (nil0 < 0) return 0;
+  comp_stamp_nodes_from(c, base, bg);
+  int w0 = ph_lvar(c, nt, 1, xn, nil0, bg, blk);
+  /* the begin without its ensure, in one that holds what it raises */
+  nt_node_set_ref(nt, bg, "ensure_clause", -1);
+  int rd_e = ph_lvar(c, nt, 0, en_, -1, bg, blk);
+  int wx = ph_lvar(c, nt, 1, xn, rd_e, bg, blk);
+  base = nt->count;
+  int inner = ast_stmts(nt, &bg, 1), rs_st = ast_stmts(nt, &wx, 1), cls = ast_const_read(nt, "Exception");
+  int rs = nt_new_node(nt, "RescueNode"), tgt = nt_new_node(nt, "LocalVariableTargetNode"), outer = nt_new_node(nt, "BeginNode");
+  if (w0 < 0 || rd_e < 0 || wx < 0 || inner < 0 || rs_st < 0 || cls < 0 || rs < 0 || tgt < 0 || outer < 0) return 0;
+  comp_stamp_nodes_from(c, base, bg);
+  nt_node_set_str(nt, tgt, "name", en_);
+  if (blk >= 0 && (nt_kind(nt, blk) == NK_BlockNode || nt_kind(nt, blk) == NK_LambdaNode)) nt_node_set_int(nt, tgt, "decl", blk);
+  nt_node_set_arr(nt, rs, "exceptions", &cls, 1);
+  nt_node_set_ref(nt, rs, "reference", tgt);
+  nt_node_set_ref(nt, rs, "statements", rs_st);
+  nt_node_set_ref(nt, outer, "statements", inner);
+  nt_node_set_ref(nt, outer, "rescue_clause", rs);
+  long long ln = nt_int(nt, bg, "node_line", 0), fl = nt_int(nt, bg, "node_file", 0);
+  int nodes[6] = { rs, tgt, outer, cls, inner, rs_st };
+  for (int i = 0; i < 6; i++) { nt_node_set_int(nt, nodes[i], "node_line", ln); nt_node_set_int(nt, nodes[i], "node_file", fl); }
+  /* raise x if x */
+  int rd_x = ph_lvar(c, nt, 0, xn, -1, bg, blk), rd_x2 = ph_lvar(c, nt, 0, xn, -1, bg, blk);
+  base = nt->count;
+  int ra = ast_args(nt, &rd_x2, 1), rc = ra >= 0 ? ast_call(nt, -1, "raise", ra) : -1;
+  if (rd_x < 0 || rd_x2 < 0 || rc < 0) return 0;
+  comp_stamp_nodes_from(c, base, bg);
+  nt_mark_builtin_call(nt, rc);
+  nt_node_set_int(nt, rc, "node_line", ln); nt_node_set_int(nt, rc, "node_file", fl);
+  int rr = ph_guard(c, nt, 0, rd_x, rc, bg);
+  if (rr < 0) return 0;
+  int ec = 0; const int *eb = nt_arr(nt, es, "body", &ec);
+  SP_VEC_ENSURE(*out, *cout, *nout + 3 + ec, 16);
+  (*out)[(*nout)++] = w0;
+  (*out)[(*nout)++] = outer;
+  eb = nt_arr(nt, es, "body", &ec);
+  for (int i = 0; i < ec; i++) (*out)[(*nout)++] = eb[i];
+  (*out)[(*nout)++] = rr;
+  return 1;
+}
 /* one StatementsNode's park sites, one round: a statement's call that may park has its operands that are not plain
    reads moved into temps ahead of it (a rewind re-issues the call: they must not run again); a statement's call that
    does not park but has an operand that may, the operands up to the last such moved likewise (then a statement of
@@ -1972,16 +2116,75 @@ static int ph_stmts(Compiler *c, NodeTable *nt, ANameHash *names, int st, int bl
   nt_arr(nt, st, "body", &bc);
   if (bc <= 0) return 0;
   int changed = 0, *nb = NULL, nnb = 0, cnb = 0;
+  /* (the list's parent, once: a loop's body throws its last statement's value away too) */
+  int lp0 = comp_parent_map(c)[st];
+  int in_loop = lp0 >= 0 && (nt_kind(nt, lp0) == NK_WhileNode || nt_kind(nt, lp0) == NK_UntilNode);
   for (int i = 0; i < bc; i++) {
     int s = nt_arr(nt, st, "body", &bc)[i];   /* (re-read: new nodes may move the arrays) */
     int call = -1;
     NodeKind sk = nt_kind(nt, s);
-    /* a rescue clause that may park, out of its begin (a begin whose value goes unused: not the list's last, unless
-       a loop's body holds the list) */
-    if (sk == NK_BeginNode && nt_ref(nt, s, "rescue_clause") >= 0) {
-      int lp = comp_parent_map(c)[st];
-      int unused = i + 1 < bc || (lp >= 0 && (nt_kind(nt, lp) == NK_WhileNode || nt_kind(nt, lp) == NK_UntilNode));
-      if (unused && ph_rescue_out(c, nt, names, s, blk, &nb, &nnb, &cnb)) { changed++; continue; }
+    /* (a statement whose value goes unused: not the list's last, unless a loop's body holds the list) */
+    int unused = i + 1 < bc || in_loop;
+    /* a park in an ensure clause: the ensure past its begin, the exception held and raised again */
+    if (sk == NK_BeginNode && nt_ref(nt, s, "ensure_clause") >= 0 && unused && ph_ensure_out(c, nt, names, s, blk, &nb, &nnb, &cnb)) { changed++; continue; }
+    /* a rescue clause that may park, out of its begin */
+    if (sk == NK_BeginNode && nt_ref(nt, s, "rescue_clause") >= 0 && unused && ph_rescue_out(c, nt, names, s, blk, &nb, &nnb, &cnb)) { changed++; continue; }
+    /* `x = begin ... end` that may park: the write into its body's (or else's) and each clause's last statement */
+    if (sk == NK_LocalVariableWriteNode && nt_kind(nt, nt_ref(nt, s, "value")) == NK_BeginNode && ph_reaches(nt, nt_ref(nt, s, "value"), names, 0)) {
+      int bgv = nt_ref(nt, s, "value");
+      if (ph_begin_write(c, nt, s, bgv, blk)) {
+        SP_VEC_ENSURE(nb, cnb, nnb + 1, 16);
+        nb[nnb++] = bgv;
+        changed++;
+        continue;
+      }
+    }
+    /* `x = a || b` (&&) with b that may park, a not: `x = a; x = b unless x` (if x); `x ||= b`: `x = b unless x`;
+       a statement `a || b`: `b unless a` (if a) */
+    if (unused && (sk == NK_LocalVariableWriteNode || sk == NK_LocalVariableOrWriteNode || sk == NK_LocalVariableAndWriteNode ||
+                   sk == NK_OrNode || sk == NK_AndNode)) {
+      int ov = sk == NK_OrNode || sk == NK_AndNode ? s : nt_ref(nt, s, "value");
+      NodeKind ok2 = ov >= 0 ? nt_kind(nt, ov) : NK_NONE;
+      const char *wn = sk == NK_OrNode || sk == NK_AndNode ? NULL : nt_str(nt, s, "name");
+      int depth = sk == NK_OrNode || sk == NK_AndNode ? 0 : (int)nt_int(nt, s, "depth", 0);
+      int done = 0;
+      if (sk == NK_LocalVariableWriteNode && (ok2 == NK_OrNode || ok2 == NK_AndNode) && depth == 0) {
+        int a = nt_ref(nt, ov, "left"), b2 = nt_ref(nt, ov, "right");
+        if (ph_reaches(nt, b2, names, 0) && !ph_reaches(nt, a, names, 0)) {
+          nt_node_set_ref(nt, s, "value", a);
+          int pr = ph_lvar(c, nt, 0, wn, -1, s, blk), w2 = ph_lvar(c, nt, 1, wn, b2, s, blk);
+          int g = pr >= 0 && w2 >= 0 ? ph_guard(c, nt, ok2 == NK_OrNode, pr, w2, s) : -1;
+          if (g >= 0) {
+            SP_VEC_ENSURE(nb, cnb, nnb + 2, 16);
+            nb[nnb++] = s; nb[nnb++] = g;
+            for (int round = 0; round < 16; round++) if (!ph_stmts(c, nt, names, nt_ref(nt, g, "statements"), blk)) break;
+            done = 1;
+          }
+        }
+      }
+      else if ((sk == NK_LocalVariableOrWriteNode || sk == NK_LocalVariableAndWriteNode) && depth == 0 && ph_reaches(nt, ov, names, 0)) {
+        int pr = ph_lvar(c, nt, 0, wn, -1, s, blk), w2 = ph_lvar(c, nt, 1, wn, ov, s, blk);
+        int g = pr >= 0 && w2 >= 0 ? ph_guard(c, nt, sk == NK_LocalVariableOrWriteNode, pr, w2, s) : -1;
+        if (g >= 0) {
+          SP_VEC_ENSURE(nb, cnb, nnb + 1, 16);
+          nb[nnb++] = g;
+          for (int round = 0; round < 16; round++) if (!ph_stmts(c, nt, names, nt_ref(nt, g, "statements"), blk)) break;
+          done = 1;
+        }
+      }
+      else if (sk == NK_OrNode || sk == NK_AndNode) {
+        int a = nt_ref(nt, s, "left"), b2 = nt_ref(nt, s, "right");
+        if (ph_reaches(nt, b2, names, 0) && !ph_reaches(nt, a, names, 0)) {
+          int g = ph_guard(c, nt, sk == NK_OrNode, a, b2, s);
+          if (g >= 0) {
+            SP_VEC_ENSURE(nb, cnb, nnb + 1, 16);
+            nb[nnb++] = g;
+            for (int round = 0; round < 16; round++) if (!ph_stmts(c, nt, names, nt_ref(nt, g, "statements"), blk)) break;
+            done = 1;
+          }
+        }
+      }
+      if (done) { changed++; continue; }
     }
     /* `v = c ? A : B` whose branch may park: `if c then v = A else v = B end` */
     if (sk == NK_LocalVariableWriteNode) {
@@ -1995,13 +2198,12 @@ static int ph_stmts(Compiler *c, NodeTable *nt, ANameHash *names, int st, int bl
         continue;
       }
     }
-    if (sk == NK_CallNode || sk == NK_ArrayNode) call = s;
-    else if ((sk == NK_LocalVariableWriteNode || sk == NK_InstanceVariableWriteNode) &&
-             (nt_kind(nt, nt_ref(nt, s, "value")) == NK_CallNode || nt_kind(nt, nt_ref(nt, s, "value")) == NK_ArrayNode)) call = nt_ref(nt, s, "value");
+    if (ph_operand_holder(nt, s)) call = s;
+    else if ((sk == NK_LocalVariableWriteNode || sk == NK_InstanceVariableWriteNode) && ph_operand_holder(nt, nt_ref(nt, s, "value"))) call = nt_ref(nt, s, "value");
     else if (sk == NK_ReturnNode) {
       int ra = nt_ref(nt, s, "arguments"), rc = 0;
       const int *rv = ra >= 0 ? nt_arr(nt, ra, "arguments", &rc) : NULL;
-      if (rc == 1 && (nt_kind(nt, rv[0]) == NK_CallNode || nt_kind(nt, rv[0]) == NK_ArrayNode)) call = rv[0];
+      if (rc == 1 && ph_operand_holder(nt, rv[0])) call = rv[0];
     }
     PhOp ops[24]; int nops = 0, upto = -1;
     if (call >= 0 && (nt_kind(nt, call) == NK_ArrayNode || nt_ref(nt, call, "block") < 0) && ph_ops(nt, call, ops, 24, &nops)) {
