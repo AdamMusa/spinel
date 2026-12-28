@@ -1000,7 +1000,10 @@ sp_Fiber *sp_fiber_worker_root(void) { return &sp_fiber_root; }
 static void sp_fiber_save_roots(sp_Fiber *f) {
   if (f->stack) sp_gc_wb((void *)f); /* the snapshot may name young objects, and only a scanned fiber follows it now: an old fiber has to be remembered (#4525) */
   if (f->saved_roots_cap < sp_gc_nroots) {
-    int nc = sp_gc_nroots > 64 ? (sp_gc_nroots <= INT_MAX / 2 ? sp_gc_nroots * 2 : sp_gc_nroots) : 64;
+    /* from 8, doubling: a parked fiber holds a handful of roots, and every
+       one of 10,000 parked fibers paid for 64 */
+    int nc = f->saved_roots_cap ? f->saved_roots_cap : 8;
+    while (nc < sp_gc_nroots) nc = nc <= INT_MAX / 2 ? nc * 2 : sp_gc_nroots;
     void ***nx = (void ***)realloc(f->saved_roots, sizeof(void **) * (size_t)nc);
     if (!nx) { fputs("spinel: out of memory\n", stderr); _exit(1); }
     f->saved_roots = nx;
