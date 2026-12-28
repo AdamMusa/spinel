@@ -1804,11 +1804,17 @@ static void sp_rw_hint_note(void (*body)(sp_Fiber *), unsigned len) {
   unsigned h = (unsigned)(((uintptr_t)body >> 4) & 31u);
   sp_rw_hint[h].body = body; sp_rw_hint[h].len = len;
 }
+/* the anchor the records' descriptors are found from (sp_rw_trailer) */
+const char sp_rw_anchor[8];
 /* the parking fiber's buffer is full: grow it (kept for its later parks) */
-void *sp_rw_push_slow(const sp_rw_desc *d) {
+void *sp_rw_push_slow(const sp_rw_desc *d, int site) {
   sp_Fiber *f = sp_sfiber_cur;
   if (!f) { fprintf(stderr, "spinel: stackless fiber: an unwind with no stackless fiber running (%s)\n", d->name); abort(); }
-  size_t total = SP_RW_ALIGN(d->size) + sizeof d;
+  {
+    long long off = (long long)((const char *)d - sp_rw_anchor);
+    if (off != (int)off) { fprintf(stderr, "spinel: stackless fiber: %s's descriptor is out of the trailer's reach\n", d->name); abort(); }
+  }
+  size_t total = SP_RW_ALIGN(d->size) + sizeof(sp_rw_trailer);
   size_t first = 128;
   { unsigned h = (unsigned)(((uintptr_t)f->body >> 4) & 31u);
     if (sp_rw_hint[h].body == f->body && sp_rw_hint[h].len >= f->sl_len + total) first = sp_rw_hint[h].len; }
@@ -1823,13 +1829,14 @@ void *sp_rw_push_slow(const sp_rw_desc *d) {
   else nb = realloc(f->sl_frames, nc);
   if (!nb) sp_oom_die();
   f->sl_frames = nb; f->sl_cap = (unsigned)nc;
-  return sp_rw_push(d);
+  return sp_rw_push(d, site);
 }
 void *sp_rw_pop_slow(const sp_rw_desc *d) {
   sp_Fiber *f = sp_sfiber_cur;
-  if (!f || f->sl_len < sizeof d) { fprintf(stderr, "spinel: stackless fiber: no frame to rewind into (%s)\n", d->name); abort(); }
-  const sp_rw_desc *rd;
-  memcpy(&rd, (unsigned char *)f->sl_frames + f->sl_len - sizeof rd, sizeof rd);
+  if (!f || f->sl_len < sizeof(sp_rw_trailer)) { fprintf(stderr, "spinel: stackless fiber: no frame to rewind into (%s)\n", d->name); abort(); }
+  sp_rw_trailer t;
+  memcpy(&t, (unsigned char *)f->sl_frames + f->sl_len - sizeof t, sizeof t);
+  const sp_rw_desc *rd = sp_rw_trailer_desc(&t);
   fprintf(stderr, "spinel: stackless fiber: rewind into %s found %s's frame\n", d->name, rd->name);
   abort();
 }
@@ -1843,10 +1850,11 @@ static void sp_rw_mark_record(const sp_rw_desc *d, const unsigned char *data) {
   }
 }
 static void sp_rw_mark_span(const unsigned char *base, size_t len) {
-  while (len >= sizeof(void *)) {
-    const sp_rw_desc *d;
-    memcpy(&d, base + len - sizeof d, sizeof d);
-    size_t total = SP_RW_ALIGN(d->size) + sizeof d;
+  while (len >= sizeof(sp_rw_trailer)) {
+    sp_rw_trailer t;
+    memcpy(&t, base + len - sizeof t, sizeof t);
+    const sp_rw_desc *d = sp_rw_trailer_desc(&t);
+    size_t total = SP_RW_ALIGN(d->size) + sizeof t;
     if (total > len) break;
     sp_rw_mark_record(d, base + len - total);
     len -= total;

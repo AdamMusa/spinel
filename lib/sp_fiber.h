@@ -152,33 +152,41 @@ extern SP_TLS int sp_rw;
 enum { SP_RW_KIND_PTR = 1, SP_RW_KIND_RBVAL = 2, SP_RW_KIND_STR = 3 };
 typedef struct sp_rw_desc { unsigned size; unsigned n; const unsigned *off; const unsigned char *kind; const char *name; } sp_rw_desc;
 /* The records go straight into the parking fiber's own buffer (sl_frames, sl_cap bytes), sl_len the end of them:
-   an unwind pushes there (a record: the locals, d->size rounded up to 8, then its descriptor), a rewind pops back
+   an unwind pushes there (a record: the locals, d->size rounded up to 8, then its trailer: descriptor and site), a rewind pops back
    from the end, down to 0 at the park point. */
-void *sp_rw_push_slow(const sp_rw_desc *d);
-void *sp_rw_pop_slow(const sp_rw_desc *d);
 sp_Fiber *sp_Fiber_new_stackless(void (*body)(sp_Fiber *));
 /* ...with its body's captures in its own allocation (user_data), traced by scan_in */
 sp_Fiber *sp_Fiber_new_stackless_cap(void (*body)(sp_Fiber *), size_t cap_size, void (*scan_in)(void *));
 /* The stackless fiber running now, and the fiber whose stack it runs on. sp_fiber_current stays that fiber (a whole
    sp_Fiber, which the runtime's switches and per-fiber state read); Fiber.current and Fiber.yield go by these. */
 extern SP_TLS sp_Fiber *sp_sfiber_cur, *sp_sfiber_owner;
-static inline SP_ALWAYS_INLINE void *sp_rw_push(const sp_rw_desc *d) {
+/* A record's trailer, 8 bytes after its locals: where its descriptor is, as a 32-bit offset from sp_rw_anchor (the
+   descriptors are static data of the one program image), and the site its function parked at. */
+extern const char sp_rw_anchor[];
+typedef struct { int desc_off; int site; } sp_rw_trailer;
+static inline const sp_rw_desc *sp_rw_trailer_desc(const sp_rw_trailer *t) { return (const sp_rw_desc *)(sp_rw_anchor + t->desc_off); }
+void *sp_rw_push_slow(const sp_rw_desc *d, int site);
+void *sp_rw_pop_slow(const sp_rw_desc *d);
+static inline SP_ALWAYS_INLINE void *sp_rw_push(const sp_rw_desc *d, int site) {
   sp_Fiber *f = sp_sfiber_cur;
-  size_t total = ((d->size + 7u) & ~(size_t)7u) + sizeof d;
+  size_t total = ((d->size + 7u) & ~(size_t)7u) + sizeof(sp_rw_trailer);
   unsigned len = f ? f->sl_len : 0;
-  if (SP_UNLIKELY(!f || len + total > f->sl_cap)) return sp_rw_push_slow(d);
+  if (SP_UNLIKELY(!f || len + total > f->sl_cap)) return sp_rw_push_slow(d, site);
   unsigned char *r = (unsigned char *)f->sl_frames + len;
-  f->sl_len = len + (unsigned)total;   /* (ahead of the descriptor's store, which could alias it) */
-  memcpy(r + total - sizeof d, &d, sizeof d);
+  f->sl_len = len + (unsigned)total;   /* (ahead of the trailer's store, which could alias it) */
+  sp_rw_trailer t = { (int)((const char *)d - sp_rw_anchor), site };
+  memcpy(r + total - sizeof t, &t, sizeof t);
   return r;
 }
-static inline SP_ALWAYS_INLINE void *sp_rw_pop(const sp_rw_desc *d) {
+/* the record of this function's frame, its site in *site */
+static inline SP_ALWAYS_INLINE void *sp_rw_pop(const sp_rw_desc *d, int *site) {
   sp_Fiber *f = sp_sfiber_cur;
-  size_t total = ((d->size + 7u) & ~(size_t)7u) + sizeof d;
-  const sp_rw_desc *rd;
+  size_t total = ((d->size + 7u) & ~(size_t)7u) + sizeof(sp_rw_trailer);
   if (SP_UNLIKELY(!f || f->sl_len < total)) return sp_rw_pop_slow(d);
-  memcpy(&rd, (unsigned char *)f->sl_frames + f->sl_len - sizeof rd, sizeof rd);
-  if (SP_UNLIKELY(rd != d)) return sp_rw_pop_slow(d);
+  sp_rw_trailer t;
+  memcpy(&t, (unsigned char *)f->sl_frames + f->sl_len - sizeof t, sizeof t);
+  if (SP_UNLIKELY(t.desc_off != (int)((const char *)d - sp_rw_anchor))) return sp_rw_pop_slow(d);
+  *site = t.site;
   f->sl_len -= (unsigned)total;
   return (unsigned char *)f->sl_frames + f->sl_len;
 }

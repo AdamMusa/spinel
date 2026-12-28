@@ -11294,8 +11294,8 @@ static void rw_begin(Buf *b, const char *fname, const char *sig, size_t siglen, 
      each site) */
   buf_puts(b, "/*SP_RW_DESC*/");
   buf_puts(b, "    int _sp_site = 0; (void)_sp_site; int _sp_go = 0; (void)_sp_go;/*SP_RW_EXC0*/\n");
-  buf_puts(b, "    if (SP_UNLIKELY(sp_rw == SP_RW_REWIND)) {\n      struct _sp_rec *_sp_r = (struct _sp_rec *)sp_rw_pop(&_sp_desc);\n");
-  buf_puts(b, "      switch (_sp_r->site) {/*SP_RW_CASES*/ default: abort(); }\n    }\n");
+  buf_puts(b, "    if (SP_UNLIKELY(sp_rw == SP_RW_REWIND)) {\n      int _sp_rsite = 0;\n      struct _sp_rec *_sp_r = (struct _sp_rec *)sp_rw_pop(&_sp_desc, &_sp_rsite); (void)_sp_r;\n");
+  buf_puts(b, "      switch (_sp_rsite) {/*SP_RW_CASES*/ default: abort(); }\n    }\n");
   g_rw_cases_at = b->len;
 }
 /* the last copy of a marker in the function's text replaced (text inserted ahead of it since moves it) */
@@ -11389,14 +11389,18 @@ static void rw_end(Compiler *c, Buf *b, const char *ret_stmt, int def_node) {
   free(cases.p);
   /* the record: the locals live at some site, by their own types; how the collector traces each */
   Buf desc = {0};
-  buf_puts(&desc, "    struct _sp_rec { int site;");
+  int nlive = 0;
+  for (int i = 0; i < nv; i++) nlive += anylive[i];
+  /* (no local live at any site: an empty record, its size 0) */
+  buf_puts(&desc, nlive ? "    struct _sp_rec {" : "    struct _sp_rec { char _sp_none;");
   for (int i = 0; i < nv; i++) if (anylive[i]) buf_printf(&desc, " __typeof__(%s) v%d;", g_rw_var[i], i);
   buf_puts(&desc, " };\n    static const unsigned _sp_off[] = { 0");
   int nk = 0;
   for (int i = 0; i < nv; i++) if (anylive[i] && g_rw_kind[i]) { buf_printf(&desc, ", offsetof(struct _sp_rec, v%d)", i); nk++; }
   buf_puts(&desc, " };\n    static const unsigned char _sp_kind[] = { 0");
   for (int i = 0; i < nv; i++) if (anylive[i] && g_rw_kind[i]) buf_printf(&desc, ", %d", g_rw_kind[i]);
-  buf_printf(&desc, " };\n    static const sp_rw_desc _sp_desc = { sizeof(struct _sp_rec), %d, _sp_off + 1, _sp_kind + 1, \"%s\" };\n", nk, g_rw_fname);
+  buf_printf(&desc, " };\n    static const sp_rw_desc _sp_desc = { %s, %d, _sp_off + 1, _sp_kind + 1, \"%s\" };\n",
+             nlive ? "sizeof(struct _sp_rec)" : "0", nk, g_rw_fname);
   rw_fill(b, "/*SP_RW_DESC*/", desc.p);
   free(desc.p);
   /* the handler depth to go back to: only where the function arms handlers of its own (a callee gives back its own) */
@@ -11406,7 +11410,7 @@ static void rw_end(Compiler *c, Buf *b, const char *ret_stmt, int def_node) {
   buf_printf(b, "    %s   /* (the normal end: _sp_spill is reached only by a goto) */\n", ret_stmt);
   buf_puts(b, "  _sp_spill: {\n");
   if (arms) buf_puts(b, "    sp_exc_top = _sp_exc_top0;   /* (the handlers of the begins it leaves: they are armed again on the rewind) */\n");
-  buf_puts(b, "    struct _sp_rec *_sp_w = (struct _sp_rec *)sp_rw_push(&_sp_desc);\n    _sp_w->site = _sp_site;\n");
+  buf_puts(b, "    struct _sp_rec *_sp_w = (struct _sp_rec *)sp_rw_push(&_sp_desc, _sp_site); (void)_sp_w;\n");
   /* the stores: the same for every site, or by site where some local is dead at one */
   int uniform = 1;
   for (int k = 1; k <= g_rw_max && uniform; k++) if (g_rw_labelled[k]) for (int i = 0; i < nv; i++) if (anylive[i] && dead[(size_t)k * (size_t)nv + i]) uniform = 0;
