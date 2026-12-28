@@ -30667,6 +30667,13 @@ static void oa_reader_calls(Compiler *c, OaCtx *ctx, const ANameHash *ivnames) {
 }
 
 /* 2. Associate each tracked read with its storage. */
+/* the slot of the global a read or write of one names, or -1 */
+static int oa_global_slot(Compiler *c, const OaCtx *ctx, int id) {
+  const char *nm = nt_str(c->nt, id, "name");
+  if (!nm || nm[0] != '$') return -1;
+  LocalVar *gv = comp_gvar(c, nm + 1);
+  return gv ? oa_find(ctx->sl, ctx->n, OA_CONST, gv) : -1;
+}
 static void oa_index_reads(Compiler *c, OaCtx *ctx) {
   const NodeTable *nt = c->nt;
   const unsigned char *dead = ctx->dead;
@@ -30692,6 +30699,17 @@ static void oa_index_reads(Compiler *c, OaCtx *ctx) {
         int dyn = 0, i = oa_const_slot(c, ctx, id, &dyn);
         if (i >= 0) { if (dyn) ctx->sl[i].alive = 0; else oa_set_read_slot(ctx, id, i); }
       }
+    /* a global's reads; a write whose value something reads hands the Array on as a read would (as a local's) */
+    NT_FOREACH_KIND(nt, NK_GlobalVariableReadNode, id) {
+      if (dead && dead[id]) continue;
+      int i = oa_global_slot(c, ctx, id);
+      if (i >= 0) oa_set_read_slot(ctx, id, i);
+    }
+    NT_FOREACH_KIND(nt, NK_GlobalVariableWriteNode, id) {
+      if (dead && dead[id]) continue;
+      int i = oa_global_slot(c, ctx, id);
+      if (i >= 0 && !oa_value_dropped(c, id)) ctx->sl[i].alive = 0;
+    }
   }
   if (ctx->ivnames.n) {
     NT_FOREACH_KIND(nt, NK_InstanceVariableReadNode, id) {
@@ -30794,7 +30812,22 @@ static void oa_classify_writes(Compiler *c, OaCtx *ctx) {
       oa_write_source(c, ctx, oa_instance_slot(c, ctx, id), id);
     }
   }
-  if (ctx->has_const_slot) oa_classify_const_writes(c, ctx);
+  if (ctx->has_const_slot) {
+    oa_classify_const_writes(c, ctx);
+    /* a global's plain writes, as a local's; any other write of one (`$g ||= x`, `$g += x`, a multi-write) leaves it
+       the boxed array */
+    NT_FOREACH_KIND(nt, NK_GlobalVariableWriteNode, id) {
+      if (ctx->dead && ctx->dead[id]) continue;
+      oa_write_source(c, ctx, oa_global_slot(c, ctx, id), id);
+    }
+    const NodeKind gw[4] = { NK_GlobalVariableOrWriteNode, NK_GlobalVariableAndWriteNode, NK_GlobalVariableOperatorWriteNode,
+                             NK_GlobalVariableTargetNode };
+    for (int k = 0; k < 4; k++)
+      NT_FOREACH_KIND(nt, gw[k], id) {
+        int i = oa_global_slot(c, ctx, id);
+        if (i >= 0) ctx->sl[i].alive = 0;
+      }
+  }
 }
 
 /* 5b. Explicit returns and the method tail feed the same slot. */
@@ -31572,6 +31605,8 @@ static void oa_reset_arrays(Compiler *c) {
   }
   for (int i = 0; i < c->nconsts; i++)
     if (ty_is_ptr_array(c->consts[i].oa_pin)) lv_set_type(&c->consts[i], TY_POLY_ARRAY);
+  for (int i = 0; i < c->ngvars; i++)
+    if (ty_is_ptr_array(c->gvars[i].oa_pin)) lv_set_type(&c->gvars[i], TY_POLY_ARRAY);
 }
 
 /* A builder that lost its last candidate no longer appears in this
@@ -31716,6 +31751,18 @@ static OaSlots oa_candidates(Compiler *c) {
     LocalVar *cv = &c->consts[i];
     if (cv->type != TY_POLY_ARRAY || cv->rbs_seeded) continue;
     oa_add_slot(&slots, OA_CONST, cv, &cv->oa_pin);
+  }
+  /* A global is a program-wide slot as a constant is: one name, one value (its LocalVar keys it, so it shares the
+     constants' handling, OA_CONST, with no entry of theirs). Not a special one ($~, $1, $stdout...). */
+  for (int i = 0; i < c->ngvars && !c->n_cext_extensions; i++) {
+    LocalVar *gv = &c->gvars[i];
+    const char *gn = gv->name;
+    if (gv->type != TY_POLY_ARRAY || gv->rbs_seeded || !gn || !gn[0]) continue;
+    if (!((gn[0] >= 'a' && gn[0] <= 'z') || (gn[0] >= 'A' && gn[0] <= 'Z') || gn[0] == '_')) continue;
+    if (sp_streq(gn, "stdout") || sp_streq(gn, "stderr") || sp_streq(gn, "stdin") || sp_streq(gn, "LOAD_PATH") ||
+        sp_streq(gn, "LOADED_FEATURES") || sp_streq(gn, "PROGRAM_NAME") || sp_streq(gn, "DEBUG") || sp_streq(gn, "VERBOSE") ||
+        sp_streq(gn, "FILENAME") || sp_streq(gn, "SAFE")) continue;
+    oa_add_slot(&slots, OA_CONST, gv, &gv->oa_pin);
   }
   return slots;
 }
