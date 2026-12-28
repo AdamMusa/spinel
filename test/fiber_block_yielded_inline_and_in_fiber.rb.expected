@@ -1,0 +1,7 @@
+inline blk0-1
+inline blk2-3
+3
+fiber done blk1-3
+:parked
+inline inline-parked 42
+:outer_done

@@ -64364,11 +64364,16 @@ static NtWalkAction reads_implicit_block(const NodeTable *nt, int id, int depth,
 }
 /* --stackless-fibers: are all of def d's yields inside Fiber.new blocks of its own (`Fiber.new { yield }`)? Its block
    parameter is then only a value the fibers' captures hold (a Proc, by pointer: no cell to share) */
-static int yblk_only_in_fibers_walk(const NodeTable *nt, int n, int in_fiber, int depth) {
+/* (in_fiber: 0 the method's own body, 1 a fiber's block, 2 another closure. A yield in the body runs the block
+   during the call, as the caller's frame holds it; one in a fiber counts in *nf) */
+static int yblk_only_in_fibers_walk(const NodeTable *nt, int n, int in_fiber, int depth, int *nf) {
   if (n < 0 || depth > 400) return 1;
   NodeKind k = nt_kind(nt, n);
   if (k == NK_DefNode) return 1;
-  if (k == NK_YieldNode && !in_fiber) return 0;
+  if (k == NK_YieldNode) {
+    if (in_fiber == 2) return 0;
+    if (in_fiber == 1) (*nf)++;
+  }
   if (k == NK_BlockArgumentNode || k == NK_ForwardingArgumentsNode || k == NK_ForwardingSuperNode) return 0;
   if (k == NK_CallNode) {
     const char *cn = nt_str(nt, n, "name");
@@ -64377,19 +64382,19 @@ static int yblk_only_in_fibers_walk(const NodeTable *nt, int n, int in_fiber, in
     int fib = cn && sp_streq(cn, "new") && rcv >= 0 && nt_kind(nt, rcv) == NK_ConstantReadNode && sp_streq(nt_str(nt, rcv, "name"), "Fiber");
     int ch;
     for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); )
-      if (!yblk_only_in_fibers_walk(nt, ch, in_fiber || (fib && ch == blk), depth + 1)) return 0;
+      if (!yblk_only_in_fibers_walk(nt, ch, in_fiber == 0 && fib && ch == blk ? 1 : in_fiber, depth + 1, nf)) return 0;
     return 1;
   }
-  if ((k == NK_BlockNode || k == NK_LambdaNode) && !in_fiber) {
+  if ((k == NK_BlockNode || k == NK_LambdaNode) && in_fiber == 0) {
     /* (a yield in another closure: that one may outlive the call) */
     int ch;
     for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); )
-      if (!yblk_only_in_fibers_walk(nt, ch, 0, depth + 1)) return 0;
+      if (!yblk_only_in_fibers_walk(nt, ch, 2, depth + 1, nf)) return 0;
     return 1;
   }
   int ch;
   for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); )
-    if (!yblk_only_in_fibers_walk(nt, ch, in_fiber, depth + 1)) return 0;
+    if (!yblk_only_in_fibers_walk(nt, ch, in_fiber, depth + 1, nf)) return 0;
   return 1;
 }
 int yblk_only_in_fibers(Compiler *c, const Scope *m) {
@@ -64398,7 +64403,8 @@ int yblk_only_in_fibers(Compiler *c, const Scope *m) {
   int body = nt_ref(nt, m->def_node, "body");
   if (body < 0) return 0;
   /* (one yield at least, in a fiber) */
-  return yblk_only_in_fibers_walk(nt, body, 0, 0);
+  int nf = 0;
+  return yblk_only_in_fibers_walk(nt, body, 0, 0, &nf) && nf > 0;
 }
 
 /* The lowering of yielding methods into functions taking their block as a
