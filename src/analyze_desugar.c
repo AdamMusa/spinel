@@ -50626,7 +50626,15 @@ static int rd_params(const NodeTable *nt, int def, int *out, int cap) {
 }
 
 
+static int desugar_recursive_param_defaults_run(Compiler *c, LowerCtx *lc);
 int desugar_recursive_param_defaults_at(Compiler *c, LowerCtx *lc, int id) {
+  (void)id;
+  unsigned long long work = nt_work_now();   /* (spinel-work's step, make scale-test) */
+  int r = desugar_recursive_param_defaults_run(c, lc);
+  nt_work_step("desugar_recursive_param_defaults", work);
+  return r;
+}
+static int desugar_recursive_param_defaults_run(Compiler *c, LowerCtx *lc) {
   NodeTable *nt = (NodeTable *)c->nt;
   int n0 = nt->count;
   int nd = 0, cap = 0;
@@ -50650,7 +50658,10 @@ int desugar_recursive_param_defaults_at(Compiler *c, LowerCtx *lc, int id) {
       ds[nd].call0 = calls.n;
       rd_subtree_calls(nt, v, &ds[nd].bad, &calls);
       ds[nd].ncalls = calls.n - ds[nd].call0;
-      nd++;
+      /* (a default that calls nothing has no edge out, so no cycle holds it:
+         a program's `k: nil` defaults, tens of thousands in a generated API
+         client, each made a row and a column of the matrix below) */
+      if (ds[nd].ncalls > 0) nd++;
     }
   }
   if (nd == 0) { free(ds); free(calls.ids); return 0; }
@@ -50701,8 +50712,10 @@ int desugar_recursive_param_defaults_at(Compiler *c, LowerCtx *lc, int id) {
     /* is default i reachable from itself? */
     memset(seen, 0, (size_t)nd);
     int sp = 0, cyc = 0;
-    for (int j = 0; j < nd; j++)
+    for (int j = 0; j < nd; j++) {
+      NT_WORK();   /* (a row of the matrix: the scale test counts them) */
       if (edge[(size_t)i * nd + j] && !seen[j]) { seen[j] = 1; stack[sp++] = j; }
+    }
     while (sp > 0 && !cyc) {
       int k = stack[--sp];
       if (k == i) { cyc = 1; break; }

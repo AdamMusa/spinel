@@ -4337,6 +4337,13 @@ EXC_ATTR_WRITERS_LIMIT ?= 3.5
 # at 2x the classes and calls; kept per name (cplan_exc_respond) it is 2.97x.
 # The limit sits between them.
 EXC_PRIVATE_RESPONDS_LIMIT ?= 3.9
+# N classes whose initialize takes ten keywords that default to nil, beside one
+# default that calls its own method (test/scale/keyword_nil_defaults.sh),
+# compiled to C at N=100 and N=200: desugar_recursive_param_defaults' counted
+# work. A row and a column of the cycle search for every default grew as 3.86x
+# at 2x the classes; with only the defaults that call something in it, 1.99x.
+# The limit sits between them.
+KEYWORD_NIL_DEFAULTS_LIMIT ?= 2.8
 # A chain of forty bangs over a String a method answers, compiled to C with
 # under a CPU-time limit, as the hash-literal fan-out is:
 # strbuf_bang_self_local asked each link once per path that reaches it,
@@ -4684,6 +4691,9 @@ scale-test: $(SPINEL_WORK) $(filter packages/ffi/sp_ffi.o,$(BUNDLED_NATIVE_OBJS)
 	eawb=$$(sw -c -o "$$tmp/eaw2.c" "$$tmp/eaw2.rb") || { rm -rf "$$tmp"; exit 1; }; \
 	epra=$$(sw -c -o "$$tmp/epr1.c" "$$tmp/epr1.rb") || { rm -rf "$$tmp"; exit 1; }; \
 	eprb=$$(sw -c -o "$$tmp/epr2.c" "$$tmp/epr2.rb") || { rm -rf "$$tmp"; exit 1; }; \
+	gen keyword_nil_defaults 100 knd1.rb; gen keyword_nil_defaults 200 knd2.rb; \
+	knda=$$(sws desugar_recursive_param_defaults -c -o "$$tmp/knd1.c" "$$tmp/knd1.rb") && \
+	  kndb=$$(sws desugar_recursive_param_defaults -c -o "$$tmp/knd2.c" "$$tmp/knd2.rb") || exit 1; \
 	ffi=; if [ -n "$(filter 32,$(SPINEL_INT_BITS))" ]; then \
 	  echo "scale-test: the FFI legs skipped (a 32-bit target: the ffi package lays out pointers and long as 64-bit)"; \
 	else \
@@ -4986,6 +4996,9 @@ scale-test: $(SPINEL_WORK) $(filter packages/ffi/sp_ffi.o,$(BUNDLED_NATIVE_OBJS)
 	awk -v a="$$epra" -v b="$$eprb" -v lim="$(EXC_PRIVATE_RESPONDS_LIMIT)" 'BEGIN { if (a <= 0) exit 1; r = b / a; \
 	  printf "scale-test: rescued-value respond_to? work at 2x the classes that make the method private is %.2fx (%d, %d units; limit %.2f)\n", r, a, b, lim; exit (r > lim) }' || \
 	  { echo "scale-test: FAIL (a respond_to? on a rescued value asked each exception class and class body again, see cplan_exc_respond)"; exit 1; }; \
+	awk -v a="$$knda" -v b="$$kndb" -v lim="$(KEYWORD_NIL_DEFAULTS_LIMIT)" 'BEGIN { if (a <= 0) exit 1; r = b / a; \
+	  printf "scale-test: recursive-default search at 2x the classes with nil keyword defaults is %.2fx (%d, %d units; limit %.2f)\n", r, a, b, lim; exit (r > lim) }' || \
+	  { echo "scale-test: FAIL (every parameter default entered the recursive-default cycle search, see desugar_recursive_param_defaults)"; exit 1; }; \
 	awk -v a="$$cya" -v b="$$cyb" -v lim="$(CMETHOD_CYCLES_LIMIT)" 'BEGIN { if (a <= 0) a = 1; r = b / a; \
 	  printf "scale-test: receiving-class work at 2x a cycle of bare class-method calls is %.2fx (%d, %d units; limit %.2f)\n", r, a, b, lim; exit (r > lim) }' || \
 	  { echo "scale-test: FAIL (a class method in a cycle of bare calls was worked out again on each path into it: see cm_self_cls_visit)"; exit 1; }; \
