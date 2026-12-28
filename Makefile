@@ -1349,7 +1349,11 @@ tools: $(TOOL_BINS) bin/spin
 fluxpinel: all
 	+$(MAKE) -C fluxpinel libs SPINEL=$(CURDIR)
 	+$(MAKE) -C fluxpinel all SPINEL=$(CURDIR)
+ifeq ($(OS),Windows_NT)
+	cp -f fluxpinel/build/fluxpinel.exe bin/fluxpinel.exe
+else
 	ln -sf ../fluxpinel/build/fluxpinel bin/fluxpinel
+endif
 
 # spin: the project tool (self-hosted; see docs/spin.md). Stages the RBS
 # extractor beside the compiler when vendor/rbs is fetched: a spin-driven

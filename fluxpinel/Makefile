@@ -86,6 +86,9 @@ endif
 ifeq ($(OS),Windows_NT)
 override SPINEL := $(shell cygpath -m '$(SPINEL)')
 override CURDIR := $(shell cygpath -m '$(CURDIR)')
+# the binary's name there (FX_ROOT_EXE, which a binary that moved with its
+# tree compares with its own path)
+FX_EXE = .exe
 endif
 # The name of the source of spinel that this build reads: the tree of its
 # commit and its changes that are not committed, with the directory of
@@ -220,7 +223,7 @@ EMBED_INC =
 # the tree it is in (fx_relocated, src/load.c).
 ifneq ($(filter $(SPINEL)/%,$(CURDIR)),)
 FX_RELOCATABLE_BUILD = 1
-LIB_DIR_FLAGS += -DFX_ROOT='"$(SPINEL)"' -DFX_ROOT_EXE='"$(patsubst $(SPINEL)/%,%,$(CURDIR))/$(BUILD)/fluxpinel"'
+LIB_DIR_FLAGS += -DFX_ROOT='"$(SPINEL)"' -DFX_ROOT_EXE='"$(patsubst $(SPINEL)/%,%,$(CURDIR))/$(BUILD)/fluxpinel$(FX_EXE)"'
 endif
 endif
 # The build kit: the files that `xpin build` needs to make a binary of the
@@ -421,8 +424,14 @@ $(BUILD)/kit.conf: FORCE
 ensure-kit:
 	@if [ ! -f $(BUILD)/kit.conf ]; then $(MAKE) --no-print-directory $(BUILD)/kit.conf; fi
 
+# Windows: copies, ruby.exe and its kin (a symbolic link there takes a
+# privilege that a build does not have)
 $(NAMES): $(BUILD)/fluxpinel
+ifeq ($(OS),Windows_NT)
+	cp -f $(BUILD)/fluxpinel.exe $@.exe
+else
 	ln -sf fluxpinel $@
+endif
 
 # The generator includes the table and the traits of the spinel source, so
 # a change there regenerates the wrappers.
