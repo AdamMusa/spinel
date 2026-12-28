@@ -127,6 +127,53 @@ static void fx_load_path_add(const char *list, int at) {
   }
 }
 
+#if defined(FX_GEM_DIRS) && !defined(FX_IRB_LIBS) && !defined(FX_PROGRAM_NAME)
+/* FX_GEM_DIRS, for the tree this binary is in. The directories are paths
+   of the machine of the build: in a binary that moved with its tree (an
+   archive unpacked on another machine, FX_RELOCATABLE), each one under
+   FX_ROOT is the same directory under that tree when it is there, as
+   fx_relocated does for one path. Else a directory of the list that is
+   not there would leave `require "irb"` to the gems of a Ruby of the
+   machine, whose prism has no FFI backend for Fluxpinel. */
+static const char *fx_gem_dirs(void) {
+#ifdef FX_RELOCATABLE
+  static const char *done;
+  const char *root = fx_moved_root(), *list = FX_GEM_DIRS;
+  size_t n = strlen(FX_ROOT), size = strlen(list) + 1;
+  if (done) return done;
+  if (!root) return list;
+  for (const char *p = list; p; p = strchr(p + 1, ':')) size += strlen(root) + 1;
+  char *out = malloc(size);
+  if (!out) return list;
+  out[0] = 0;
+  for (const char *p = list; *p;) {
+    const char *end = strchr(p, ':');
+    size_t len = end ? (size_t)(end - p) : strlen(p);
+    char *dir = strndup(p, len);
+    if (dir && !strncmp(dir, FX_ROOT, n) && dir[n] == '/') {
+      size_t mlen = strlen(root) + strlen(dir + n) + 1;
+      char *moved = malloc(mlen);
+      struct stat st;
+      if (moved) {
+        snprintf(moved, mlen, "%s%s", root, dir + n);
+        if (!stat(moved, &st) && S_ISDIR(st.st_mode)) { free(dir); dir = moved; }
+        else free(moved);
+      }
+    }
+    if (dir) {
+      if (out[0]) strcat(out, ":");
+      strcat(out, dir);
+      free(dir);
+    }
+    p += len + (end ? 1 : 0);
+  }
+  return done = out;
+#else
+  return FX_GEM_DIRS;
+#endif
+}
+#endif
+
 /* The directories of the build, after -I and RUBYLIB: those of the
    packages of the project (FX_XPIN_LOAD_PATH, which `xpin build` writes
    from the -I of `spin flags`), then the gem directories. A binary of
@@ -141,7 +188,7 @@ static void fx_gem_load_path(void) {
 #ifdef FX_IRB_LIBS
   fx_load_path_add(FX_IRB_LIBS, -1);
 #elif defined(FX_GEM_DIRS) && !defined(FX_PROGRAM_NAME)
-  fx_load_path_add(FX_GEM_DIRS, -1);
+  fx_load_path_add(fx_gem_dirs(), -1);
 #endif
 }
 
