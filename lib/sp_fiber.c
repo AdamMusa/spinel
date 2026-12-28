@@ -1185,7 +1185,40 @@ static void sp_Fiber_fin(void *p) {
 #endif
 }
 static void sp_rw_mark_span(const unsigned char *base, size_t len);
-static void sp_Fiber_scan(void*p){sp_Fiber*f=(sp_Fiber*)p;if(f->stackless){/* (only the slim part is there: its captures, resumer and frames) */if(f->sl_capin&SP_SL_CAPS_IN){void(*in)(void*);memcpy(&in,(char*)f+SP_FIBER_CAP_AT,sizeof in);in(sp_sfiber_caps(f));}if(f->resumer)sp_gc_mark(f->resumer);if(f->sl_frames&&f->sl_len)sp_rw_mark_span((const unsigned char*)f->sl_frames,f->sl_len);return;}if(f->user_data)sp_gc_mark(f->user_data);if(f->storage)sp_gc_mark(f->storage);if(f->attrs)sp_gc_mark(f->attrs);if(f->tls)sp_gc_mark(f->tls);if(f->consumer)sp_gc_mark(f->consumer);if(f->return_to)sp_gc_mark(f->return_to);if(f->re_owner)sp_gc_mark(f->re_owner);sp_re_slot_mark(f->re_slot);
+/* the captures' scan of each stackless body: fixed per body, so kept once here rather than in every fiber. Entries
+   are only added (a body's key published after its scan), and a fiber is made after its body's entry */
+#define SP_SL_SCAN_TAB 1024
+static struct { void (*body)(sp_Fiber *); void (*scan)(void *); } sp_sl_scan_tab[SP_SL_SCAN_TAB];
+static void (*sp_sl_scan_of(void (*body)(sp_Fiber *)))(void *) {
+  unsigned h = (unsigned)(((uintptr_t)body >> 4) * 2654435761u) & (SP_SL_SCAN_TAB - 1);
+  for (unsigned n = 0; n < SP_SL_SCAN_TAB; n++, h = (h + 1) & (SP_SL_SCAN_TAB - 1)) {
+    void (*b)(sp_Fiber *) = __atomic_load_n(&sp_sl_scan_tab[h].body, __ATOMIC_ACQUIRE);
+    if (b == body) return __atomic_load_n(&sp_sl_scan_tab[h].scan, __ATOMIC_ACQUIRE);
+    if (!b) return NULL;
+  }
+  return NULL;
+}
+/* records body's scan: whether the table holds it (no: full) */
+static int sp_sl_scan_put(void (*body)(sp_Fiber *), void (*scan)(void *)) {
+  unsigned h = (unsigned)(((uintptr_t)body >> 4) * 2654435761u) & (SP_SL_SCAN_TAB - 1);
+  for (unsigned n = 0; n < SP_SL_SCAN_TAB; n++, h = (h + 1) & (SP_SL_SCAN_TAB - 1)) {
+    void (*b)(sp_Fiber *) = __atomic_load_n(&sp_sl_scan_tab[h].body, __ATOMIC_ACQUIRE);
+    if (b == body) return __atomic_load_n(&sp_sl_scan_tab[h].scan, __ATOMIC_ACQUIRE) == scan;
+    if (b) continue;
+    void (*want)(sp_Fiber *) = NULL;
+    /* (a claimed slot's scan is written before its key is published: a reader sees both or neither) */
+    static void (*const claimed)(sp_Fiber *) = (void (*)(sp_Fiber *))1;
+    if (__atomic_compare_exchange_n(&sp_sl_scan_tab[h].body, &want, claimed, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      __atomic_store_n(&sp_sl_scan_tab[h].scan, scan, __ATOMIC_RELEASE);
+      __atomic_store_n(&sp_sl_scan_tab[h].body, body, __ATOMIC_RELEASE);
+      return 1;
+    }
+    if (want == body) return 1;
+    n--; continue;   /* (lost the slot: look at it again) */
+  }
+  return 0;
+}
+static void sp_Fiber_scan(void*p){sp_Fiber*f=(sp_Fiber*)p;if(f->stackless){/* (only the slim part is there: its captures, resumer and frames) */if(f->sl_capin&SP_SL_CAPS_IN){void(*in)(void*)=NULL;if(f->sl_capin&SP_SL_SCAN_IN)memcpy(&in,(char*)f+SP_FIBER_CAP_AT,sizeof in);else in=sp_sl_scan_of(f->body);if(in)in(sp_sfiber_caps(f));}if(f->resumer)sp_gc_mark(f->resumer);if(f->sl_frames&&f->sl_len)sp_rw_mark_span((const unsigned char*)f->sl_frames,f->sl_len);return;}if(f->user_data)sp_gc_mark(f->user_data);if(f->storage)sp_gc_mark(f->storage);if(f->attrs)sp_gc_mark(f->attrs);if(f->tls)sp_gc_mark(f->tls);if(f->consumer)sp_gc_mark(f->consumer);if(f->return_to)sp_gc_mark(f->return_to);if(f->re_owner)sp_gc_mark(f->re_owner);sp_re_slot_mark(f->re_slot);
   /* a reachable suspended fiber keeps what its stack holds (its published
      roots); the running one's roots are live, a dead one's are gone */
   if(f!=sp_fiber_collecting&&f!=sp_fiber_current&&f->state!=3)sp_fiber_mark_roots(f);}
@@ -1899,7 +1932,9 @@ sp_Fiber *sp_Fiber_new_stackless(void (*body)(sp_Fiber *)) {
 sp_Fiber *sp_Fiber_new_stackless_cap(void (*body)(sp_Fiber *), size_t cap_size, void (*scan_in)(void *)) {
   /* the slim record, the captures' scan, the captures: one object */
   unsigned fr = sp_rw_hint_for(body);
-  size_t at = SP_FIBER_CAP_AT, frames_at = SP_RW_ALIGN(at + 8 + cap_size), total = frames_at + fr;
+  /* (the scan's pointer only where the table has no room for this body) */
+  size_t in = (sp_sl_scan_of(body) == scan_in || sp_sl_scan_put(body, scan_in)) ? 0 : 8;
+  size_t at = SP_FIBER_CAP_AT, frames_at = SP_RW_ALIGN(at + in + cap_size), total = frames_at + fr;
   sp_Fiber *f = (sp_Fiber *)sp_gc_alloc(total, sp_Fiber_sl_fin, sp_Fiber_scan);
   memset(f, 0, frames_at);
   sp_sfiber_frames_in(f, frames_at, fr);
@@ -1910,7 +1945,7 @@ sp_Fiber *sp_Fiber_new_stackless_cap(void (*body)(sp_Fiber *), size_t cap_size, 
   f->yielded_value = sp_box_nil();
   f->pass_argc = -1;
   f->owner = sp_thread_owner_id();
-  memcpy((char *)f + at, &scan_in, sizeof scan_in);
+  if (in) { memcpy((char *)f + at, &scan_in, sizeof scan_in); f->sl_capin |= SP_SL_SCAN_IN; }
   f->sl_capin |= SP_SL_CAPS_IN;   /* (the captures: sp_sfiber_caps) */
   sp_fiber_install_gc_hook();
   return f;

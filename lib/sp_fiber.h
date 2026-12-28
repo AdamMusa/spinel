@@ -96,14 +96,16 @@ unsigned char asking_name;/* inside a class method name a NoMethodError text ask
 }sp_Fiber;
 /* the size of a stackless fiber's allocation: the fields every fiber has */
 #define SP_FIBER_SLIM (offsetof(sp_Fiber, uid) + sizeof(unsigned long long))
-/* a stackless fiber's captures: the scan's pointer at SP_FIBER_CAP_AT, the captures 8 bytes on */
+/* a stackless fiber's captures, at SP_FIBER_CAP_AT: their scan is its body's in a table (sp_sl_scan_of), or, once that
+   is full, a pointer the captures follow (SP_SL_SCAN_IN) */
 #define SP_FIBER_CAP_AT (((SP_FIBER_SLIM) + 7u) & ~(size_t)7u)
-#define sp_sfiber_caps(f) ((void *)((char *)(f) + SP_FIBER_CAP_AT + 8))
+#define sp_sfiber_caps(f) ((void *)((char *)(f) + SP_FIBER_CAP_AT + (((f)->sl_capin & SP_SL_SCAN_IN) ? 8 : 0)))
 #define sp_fiber_caps(f) ((f)->stackless ? sp_sfiber_caps(f) : (f)->user_data)
 /* what the resume passed in: a stackless fiber has one slot for both ways */
 #define SP_FB_RESUMED(f) (*((f)->stackless ? &(f)->yielded_value : &(f)->resumed_value))
 #define SP_SL_CAPS_IN 1
 #define SP_SL_FRAMES_IN 2
+#define SP_SL_SCAN_IN 4
 /* A thread's fiber is done with its stack once its body has returned and the
    worker has switched off it: the stack goes back to the cache (sp_fiber.c). */
 void sp_fiber_release_stack(sp_Fiber *f);
