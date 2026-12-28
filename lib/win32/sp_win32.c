@@ -2988,7 +2988,7 @@ void *dlopen(const char *file, int mode) {
 }
 
 void *dlsym(void *handle, const char *name) {
-  if (handle && handle != GetModuleHandleW(NULL)) {
+  if (handle && handle != (void *)-1 && handle != GetModuleHandleW(NULL)) { /* (-1: RTLD_NEXT) */
     FARPROC p = GetProcAddress((HMODULE)handle, name);
     if (!p) sp_w32_dl_fail(name);
     return (void *)p;
