@@ -74550,7 +74550,10 @@ static int civ_const_access_at(Compiler *c, NodeTable *nt, int id, const int *pa
   int setter = nm && sp_streq(nm, "instance_variable_set");
   int has = nm && sp_streq(nm, "instance_variable_defined?");
   if (!setter && !has && !(nm && sp_streq(nm, "instance_variable_get"))) return 0;
-  if (!nt_pass_flag(nt, id, NT_PF_BUILTIN_ONLY) && an_defines_for_class_value(c, nm)) return 0;
+  /* (whether the program defines one of the name a class value may answer, a
+     sweep of its defs, is asked last: of a call the rest leaves as it is too,
+     made at each splice of a macro's body, it was most of the load walk) */
+  int own = !nt_pass_flag(nt, id, NT_PF_BUILTIN_ONLY);
   if (nt_ref(nt, id, "block") >= 0) return 0;
   int r = nt_ref(nt, id, "receiver");
   if (r < 0) return 0;
@@ -74576,13 +74579,13 @@ static int civ_const_access_at(Compiler *c, NodeTable *nt, int id, const int *pa
     /* a class value only the run time knows: the accessor goes on the
        class the receiver can only be or descend from, whose subclasses
        answer it each on its own slot */
-    if (!parent) { if (need) *need = 1; return 0; }
+    if (!parent) { if (need && !(own && an_defines_for_class_value(c, nm))) *need = 1; return 0; }
     m = civ_class_value_owner(nt, parent, r);
     /* (a module's hook: the accessor is the module's instance method, the
        class method of the classes that extend it) */
     inst = m >= 0 && nt_kind(nt, m) == NK_ModuleNode;
   }
-  if (m < 0) return 0;
+  if (m < 0 || (own && an_defines_for_class_value(c, nm))) return 0;
   char iv[256]; snprintf(iv, sizeof iv, "%s", iv0);
   int kind = setter ? 1 : has ? 3 : 0;
   civ_ensure_accessor_as(nt, m, iv, kind, inst);
