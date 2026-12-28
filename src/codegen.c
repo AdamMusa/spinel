@@ -11333,7 +11333,7 @@ static void rw_begin(Buf *b, const char *fname, const char *sig, size_t siglen, 
      each site) */
   buf_puts(b, "/*SP_RW_DESC*/");
   buf_puts(b, "    int _sp_site = 0; (void)_sp_site; int _sp_go = 0; (void)_sp_go;/*SP_RW_EXC0*/\n");
-  buf_puts(b, "    if (SP_UNLIKELY(sp_rw == SP_RW_REWIND)) {\n      int _sp_rsite = 0;\n      struct _sp_rec *_sp_r = (struct _sp_rec *)sp_rw_pop(&_sp_desc, &_sp_rsite); (void)_sp_r;\n");
+  buf_puts(b, "    if (SP_UNLIKELY(sp_rw == SP_RW_REWIND)) {\n      int _sp_rsite = 0;\n      /*SP_RW_POP*/\n");
   buf_puts(b, "      switch (_sp_rsite) {/*SP_RW_CASES*/ default: abort(); }\n    }\n");
   g_rw_cases_at = b->len;
   for (int i = 0; i < g_rw_nskip; i++) free(g_rw_skip[i]);
@@ -11410,8 +11410,19 @@ static void rw_end(Compiler *c, Buf *b, const char *ret_stmt, int def_node) {
   unsigned char *dead = sp_xcalloc((size_t)(g_rw_max + 1) * (size_t)(nv > 0 ? nv : 1), 1), *anylive = sp_xcalloc((size_t)(nv > 0 ? nv : 1), 1);
   for (int k = 1; k <= g_rw_max; k++) if (g_rw_labelled[k]) rw_site_dead(c, g_rw_site_node[k], dead + (size_t)k * (size_t)nv);
   for (int k = 1; k <= g_rw_max; k++) if (g_rw_labelled[k]) for (int i = 0; i < nv; i++) if (!dead[(size_t)k * (size_t)nv + i]) anylive[i] = 1;
+  /* a frame with no local live at any site and one site, outside the begins: no record at all -- an unwind passes
+     it by (pushing nothing), a rewind goes to its one site (popping nothing), so the records stay in step */
+  int nsites_l = 0, only = 0;
+  for (int k = 1; k <= g_rw_max; k++) if (g_rw_labelled[k]) { nsites_l++; only = k; }
+  int any_live = 0;
+  for (int i = 0; i < nv; i++) if (anylive[i]) any_live = 1;
+  const int *chx = NULL;
+  int bare = nsites_l == 1 && !any_live && g_rw_ndisp == 0 && park_site_regions(c, g_rw_site_node[only], &chx) == 0;
+  rw_fill(b, "/*SP_RW_POP*/", bare ? "(void)0;"
+                                   : "struct _sp_rec *_sp_r = (struct _sp_rec *)sp_rw_pop(&_sp_desc, &_sp_rsite); (void)_sp_r;");
   Buf cases = {0};
-  for (int k = 1; k <= g_rw_max; k++) {
+  if (bare) buf_printf(&cases, " case 0: goto _sp_rs%d;", only);
+  for (int k = 1; k <= g_rw_max && !bare; k++) {
     if (!g_rw_labelled[k]) continue;
     const int *ch = NULL;
     int nch = park_site_regions(c, g_rw_site_node[k], &ch);
@@ -11451,6 +11462,13 @@ static void rw_end(Compiler *c, Buf *b, const char *ret_stmt, int def_node) {
   buf_printf(b, "    %s   /* (the normal end: _sp_spill is reached only by a goto) */\n", ret_stmt);
   buf_puts(b, "  _sp_spill: {\n");
   if (arms) buf_puts(b, "    sp_exc_top = _sp_exc_top0;   /* (the handlers of the begins it leaves: they are armed again on the rewind) */\n");
+  if (bare) {
+    buf_printf(b, "    %s\n  }\n", ret_stmt);
+    free(dead); free(anylive);
+    (void)c; (void)def_node;
+    rw_pop();
+    return;
+  }
   buf_puts(b, "    struct _sp_rec *_sp_w = (struct _sp_rec *)sp_rw_push(&_sp_desc, _sp_site); (void)_sp_w;\n");
   /* the stores: the same for every site, or by site where some local is dead at one */
   int uniform = 1;
