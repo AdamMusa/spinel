@@ -355,6 +355,16 @@ SP_WEAK void (*sp_gc_collect_fn)(void) = NULL;
    (the branch above), and the C extension archives that a --gc=none
    program would share are not built for Windows. */
 void (*sp_gc_collect_fn)(void) = sp_gc_collect;
+#elif defined(__APPLE__) && !defined(SP_CEXT)
+/* Not weak in the archive an ordinary macOS program links. A weak definition
+   in an executable has dyld coalesce weak symbols across every image it
+   loads before the program's first instruction: 0.45M instructions of each
+   start (a Rusp server's 20.8M before its first initializer). Only the C
+   extension archives need to give way here (a --gc=none program with an
+   extension links them and defines the pointer itself); they are built with
+   SP_CEXT and keep the weak one below. ELF and wasm pay nothing for a weak
+   definition, and keep it. */
+void (*sp_gc_collect_fn)(void) = sp_gc_collect;
 #else
 SP_WEAK void (*sp_gc_collect_fn)(void) = sp_gc_collect;
 #endif

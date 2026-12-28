@@ -694,6 +694,14 @@ inspect-super-reach-test: $(SPINEL)
 
 test-run: inspect-super-reach-test
 
+# An ordinary macOS executable defines no weak symbol and binds to none, so
+# dyld runs no weak coalescing at start. One of test-run's legs.
+.PHONY: macho-weak-defs-test
+macho-weak-defs-test: $(SPINEL)
+	@SPINEL="$(SPINEL)" sh tools/macho_weak_defs_test.sh
+
+test-run: macho-weak-defs-test
+
 # A boxed receiver's freeze marks only the classes it can hold: a
 # String-or-nil's leaves a class no ivar rank. One of test-run's legs.
 .PHONY: freeze-poly-bound-test
