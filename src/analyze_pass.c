@@ -38723,6 +38723,20 @@ int infer_return_types(Compiler *c) {
    with the count and the last name it left there. Another list, or one
    changed behind it, rebuilds the set from the list. */
 static ANameHash cr_set; static char **cr_set_arr; static int cr_set_n; static const char *cr_set_last;
+/* "\x01<n>", the mark of method n in a scope's names, into buf (24 bytes at
+   least), as snprintf's "%d" spells n: the marks are made per class a call
+   may land on, and snprintf's locale lookup was a fifth of the walk */
+static void cr_mark_put(char *buf, int v) {
+  char tmp[16];
+  unsigned u = v < 0 ? 0u - (unsigned)v : (unsigned)v;
+  int k = 0;
+  do { tmp[k++] = (char)('0' + u % 10); u /= 10; } while (u);
+  int o = 0;
+  buf[o++] = '\x01';
+  if (v < 0) buf[o++] = '-';
+  while (k) buf[o++] = tmp[--k];
+  buf[o] = 0;
+}
 static int cr_add_name(char ***out, int *n, int *cap, const char *nm) {
   if (!nm) return 0;
   int added = 0;
@@ -38772,7 +38786,7 @@ static void cr_add_missing(Compiler *c, int m, char ***out, int *n, int *cap, in
 
 static void cr_add_scope(int mi, char ***out, int *n, int *cap) {
   char mark[24];
-  snprintf(mark, sizeof mark, "\x01%d", mi);
+  cr_mark_put(mark, mi);
   cr_add_name(out, n, cap, mark);
 }
 
@@ -39013,13 +39027,13 @@ static void cr_mark_version(Compiler *c, int id, const char *nm, int k, unsigned
   int mi = call_target(c, id, k, nm, flags, NULL);
   char mark[24];
   if (mi < 0 || cplan_sg_slot_call(c, id, k, nm, mi)) return;
-  snprintf(mark, sizeof mark, "\x01%d", mi);
+  cr_mark_put(mark, mi);
   cr_add_name(m->out, m->n, m->cap, mark);
   /* (an implied display of a version that takes parameters runs the version's own `__noarg` sibling,
      cplan_display_target) */
   int w = (flags & CT_IMPLIED) && c->scopes[mi].nparams > 0 ? noarg_display_wrapper(c, k, mi, nm, NULL) : -1;
   if (w < 0) return;
-  snprintf(mark, sizeof mark, "\x01%d", w);
+  cr_mark_put(mark, w);
   cr_add_name(m->out, m->n, m->cap, mark);
 }
 /* The marks of the methods call id binds to under its own name nm alone (cr_mark_version), not the names it reaches
@@ -39043,7 +39057,7 @@ static void cr_collect_versions(Compiler *c, const NodeTable *nt, int id, char *
       int dc = -1, mi = cplan_copy_hook_fn(c, id, k, hook, &dc);
       if (mi >= 0 && c->scopes[mi].entry != ENTRY_NONE) {
         char mark[24];
-        snprintf(mark, sizeof mark, "\x01%d", mi);
+        cr_mark_put(mark, mi);
         cr_add_name(out, n, cap, mark);
       }
       if (ty_is_object(rt)) break;
@@ -39058,7 +39072,7 @@ static void cr_collect_versions(Compiler *c, const NodeTable *nt, int id, char *
       char mark[24];
       /* (a program `new` the site may reach lists its own method ahead of the initializes) */
       if (!is_initialize_name(c->scopes[init[i]].name)) continue;
-      snprintf(mark, sizeof mark, "\x01%d", init[i]);
+      cr_mark_put(mark, init[i]);
       cr_add_name(out, n, cap, mark);
     }
     /* a `new` on a class value: the arm of each class it may reach runs the
@@ -39074,7 +39088,7 @@ static void cr_collect_versions(Compiler *c, const NodeTable *nt, int id, char *
                     ? cplan_new_arm_initialize(c, id, k) : -1;
       char mark[24];
       if (mi < 0 || !is_initialize_name(c->scopes[mi].name)) continue;
-      snprintf(mark, sizeof mark, "\x01%d", mi);
+      cr_mark_put(mark, mi);
       cr_add_name(out, n, cap, mark);
     }
     /* `super` / bare `super` in `self.new`: mark the initialize version or entry
@@ -39086,7 +39100,7 @@ static void cr_collect_versions(Compiler *c, const NodeTable *nt, int id, char *
         int mi = cplan_hook_target(c, id, k, "initialize", NULL);
         if (mi < 0 || !is_initialize_name(c->scopes[mi].name)) continue;
         char mark[24];
-        snprintf(mark, sizeof mark, "\x01%d", mi);
+        cr_mark_put(mark, mi);
         cr_add_name(out, n, cap, mark);
       }
     }
@@ -39105,7 +39119,7 @@ static void cr_collect_versions(Compiler *c, const NodeTable *nt, int id, char *
           if (mi < 0 && ci < 0) mi = cplan_hook_target(c, id, k, "initialize", NULL);
           if (mi < 0 || !is_initialize_name(c->scopes[mi].name)) continue;
           char mark[24];
-          snprintf(mark, sizeof mark, "\x01%d", mi);
+          cr_mark_put(mark, mi);
           cr_add_name(out, n, cap, mark);
         }
       }
@@ -39124,7 +39138,7 @@ static void cr_collect_versions(Compiler *c, const NodeTable *nt, int id, char *
       int mi = cplan_hook_target(c, id, cls[i], "initialize_copy", NULL);
       char mark[24];
       if (mi < 0) continue;
-      snprintf(mark, sizeof mark, "\x01%d", mi);
+      cr_mark_put(mark, mi);
       cr_add_name(out, n, cap, mark);
     }
   }
@@ -39139,7 +39153,7 @@ static void cr_collect_versions(Compiler *c, const NodeTable *nt, int id, char *
     int mi = cplan_user_fresh(c, id).mi;
     if (mi >= 0 && c->scopes[mi].class_id < 0 && c->scopes[mi].entry != ENTRY_NONE) {
       char mark[24];
-      snprintf(mark, sizeof mark, "\x01%d", mi);
+      cr_mark_put(mark, mi);
       cr_add_name(out, n, cap, mark);
     }
   }
@@ -39155,7 +39169,7 @@ static void cr_collect_versions(Compiler *c, const NodeTable *nt, int id, char *
     for (int i = 0; i < nar; i++) {
       char mark[24];
       if (!c->scopes[am[i]].replaced) continue;
-      snprintf(mark, sizeof mark, "\x01%d", am[i]);
+      cr_mark_put(mark, am[i]);
       cr_add_name(out, n, cap, mark);
     }
     free(ak); free(am);
@@ -39272,7 +39286,7 @@ static void cr_mark_hook_entries(Compiler *c, const char *name, char ***out, int
   const int *scs = cr_hook_entry_scopes(c, name, ar, &ns);
   for (int i = 0; i < ns; i++) {
     char mark[24];
-    snprintf(mark, sizeof mark, "\x01%d", scs[i]);
+    cr_mark_put(mark, scs[i]);
     cr_add_name(out, n, cap, mark);
   }
   /* Comparable's boxed `==` / `!=` derives from `<=>` in sp_user_binop_dispatch. */
@@ -39305,7 +39319,7 @@ static void cr_mark_implied(Compiler *c, char ***out, int *n, int *cap, const ch
       int mi = e->sg ? comp_cmethod_in_chain(c, e->cls, name, NULL) : comp_method_in_chain(c, e->cls, name, NULL);
       if (mi < 0 || c->scopes[mi].entry != ENTRY_TABLE) continue;
       char mark[24];
-      snprintf(mark, sizeof mark, "\x01%d", mi);
+      cr_mark_put(mark, mi);
       cr_add_name(out, n, cap, mark);
     }
   cr_mark_hook_entries(c, name, out, n, cap);
@@ -39385,7 +39399,7 @@ void cr_collect_program_end(Compiler *c, char ***out, int *n, int *cap) {
       if (!sp_streq(sc->name, rows[i].name) ||
           !(class_is_exc_subclass(c, sc->class_id) || class_is_exc_reopen(c, sc->class_id))) continue;
       char mark[32], cause[120];
-      snprintf(mark, sizeof mark, "\x01%d", s);
+      cr_mark_put(mark, s);
       snprintf(cause, sizeof cause, "ProgramNode: %s of an uncaught exception", rows[i].name);
       if (cr_add_name(out, n, cap, mark) && g_dump_implicit) ic_record(c, rows[i].name, cause);
       if (is_exception_message(rows[i].name))
@@ -39537,7 +39551,7 @@ static int cr_collect_node_marks(Compiler *c, const NodeTable *nt, int id,
     for (int i = 0; i < nn; i++) {
       char mark[24];
       if (targets[i] < 0) continue;
-      snprintf(mark, sizeof mark, "\x01%d", targets[i]);
+      cr_mark_put(mark, targets[i]);
       cr_add_name(out, n, cap, mark);
     }
   }
@@ -39587,7 +39601,7 @@ static int cr_collect_node_marks(Compiler *c, const NodeTable *nt, int id,
     int ixc = (int)nt_int(nt, id, "index_ctor", 0) - 1, ixm = ixc >= 0 ? cplan_user_new(c, id, ixc) : -1;
     if (ixm >= 0) {
       char mark[24];
-      snprintf(mark, sizeof mark, "\x01%d", ixm);
+      cr_mark_put(mark, ixm);
       cr_add_name(out, n, cap, mark);
     }
     /* `o.foo` on a value that may be main reaches main's singleton method
@@ -39597,7 +39611,7 @@ static int cr_collect_node_marks(Compiler *c, const NodeTable *nt, int id,
       int msi = an_main_singleton_only(c, nm);
       if (msi >= 0) {
         char mark[24];
-        snprintf(mark, sizeof mark, "\x01%d", msi);
+        cr_mark_put(mark, msi);
         cr_add_name(out, n, cap, mark);
       }
     }
@@ -39627,7 +39641,7 @@ static int cr_collect_node_marks(Compiler *c, const NodeTable *nt, int id,
     int smi = is_super_method_name(nm) ? method_obj_target_mi(c, id) : -1;
     if (smi >= 0) {
       char mark[24];
-      snprintf(mark, sizeof mark, "\x01%d", smi);
+      cr_mark_put(mark, smi);
       cr_add_name(out, n, cap, mark);
       /* (where that is an entry, the methods the super_method may hold, cplan_method_held) */
       cr_add_capture_arms(c, id, out, n, cap);
@@ -39653,16 +39667,16 @@ static int cr_collect_node_marks(Compiler *c, const NodeTable *nt, int id,
     if (mi < 0) mi = k >= 0 ? call_target(c, id, k, nm, CT_CMETHOD, &ml) : -1;
     /* (a method the program adds to Class or Module, on a builtin class or module constant: the reopening's own copy) */
     int rmi = mi < 0 && cn ? class_reopen_cmethod(c, id, r, nm) : -1;
-    if (rmi >= 0) { snprintf(resolved, sizeof resolved, "\x01%d", rmi); names[0] = resolved; }
+    if (rmi >= 0) { cr_mark_put(resolved, rmi); names[0] = resolved; }
     /* (a call the plan compiles to the accessor's slot reaches nothing, nor does the builtin's own method of the name) */
     else if (cplan_sg_slot_call(c, id, k, nm, mi) || (mi < 0 && ml.kind == ML_BUILTIN)) names[0] = NULL;
-    else if (mi >= 0) { snprintf(resolved, sizeof resolved, "\x01%d", mi); names[0] = resolved; }
+    else if (mi >= 0) { cr_mark_put(resolved, mi); names[0] = resolved; }
   }
   /* a call on main that finds main's own method reaches that one, not an
      Object method of the name (ct_main_target) */
   if (k0 == NK_CallNode && nm && names[0] == nm && !nt_int(nt, id, "dyn_arm", 0)) {
     int mi = ct_main_target(c, id, nm);
-    if (mi >= 0) { snprintf(resolved, sizeof resolved, "\x01%d", mi); names[0] = resolved; }
+    if (mi >= 0) { cr_mark_put(resolved, mi); names[0] = resolved; }
   }
   SP_NAME(arm_name);
   /* An arm on a class (`self`, written or not, in a `def self.`, or a class
@@ -39807,7 +39821,7 @@ static int cr_collect_node_marks(Compiler *c, const NodeTable *nt, int id,
     int pin = cplan_pin_scope(c, id);
     if (pin >= 0) {
       char mark[24];
-      snprintf(mark, sizeof mark, "\x01%d", pin);
+      cr_mark_put(mark, pin);
       cr_add_name(out, n, cap, mark);
     }
     names[0] = NULL;
@@ -39835,7 +39849,7 @@ static int cr_collect_node_marks(Compiler *c, const NodeTable *nt, int id,
         int mi = c->classes[k].instantiated ? call_target(c, id, k, nm, 0, NULL) : -1;
         if (mi < 0 || c->scopes[mi].entry != ENTRY_DISPATCH) continue;
         char mark[24];
-        snprintf(mark, sizeof mark, "\x01%d", mi);
+        cr_mark_put(mark, mi);
         cr_add_name(out, n, cap, mark);
       }
   }
@@ -39867,7 +39881,7 @@ static int cr_collect_node_marks(Compiler *c, const NodeTable *nt, int id,
      site invokes it. */
   if (k0 == NK_CallNode && id < c->ts_site_cap && c->ts_site[id] > 0) {
     char mark[24];
-    snprintf(mark, sizeof mark, "\x01%d", c->ts_site[id] - 1);
+    cr_mark_put(mark, c->ts_site[id] - 1);
     cr_add_name(out, n, cap, mark);
   }
   if (nm && names[0] && (unsigned char)names[0][0] != 1) cr_mark_hook_entries(c, nm, out, n, cap);
