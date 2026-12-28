@@ -18,7 +18,15 @@
 
 #include "fluxpinel.h"
 #include <sys/ioctl.h>
+#ifndef _WIN32
 #include <termios.h>
+#else
+/* Windows has no termios: no handle is a terminal whose mode can be set,
+   as the runtime's sp_File_tty_mode answers there (ENOTTY) */
+struct termios { int fx_none; };
+#define TCSANOW 0
+#define tcsetattr(fd, how, t) ((void)(fd), (void)(how), (void)(t), 0)
+#endif
 
 #define FX_IS(s) (!strcmp(name, (s)))
 
@@ -516,6 +524,11 @@ static void fx_tty_opts(sp_RbVal kw, int *min, int *time, int *intr) {
 /* Sets the mode kind (1 raw, 2 noecho) on fd and leaves the settings before
    it in *saved. */
 static void fx_tty_mode(int fd, struct termios *saved, int kind, sp_RbVal kw) {
+#ifdef _WIN32
+  (void)fd, (void)saved, (void)kind, (void)kw;
+  errno = ENOTTY;
+  fx_tty_raise();
+#else
   if (tcgetattr(fd, saved) != 0) fx_tty_raise();
   struct termios t = *saved;
   if (kind == 1) {
@@ -534,6 +547,7 @@ static void fx_tty_mode(int fd, struct termios *saved, int kind, sp_RbVal kw) {
     t.c_lflag &= ~(tcflag_t)(ECHO | ECHOE | ECHOK | ECHONL);
   }
   if (tcsetattr(fd, TCSANOW, &t) != 0) fx_tty_raise();
+#endif
 }
 
 /* The block form: the block takes the IO, and the settings come back when
@@ -753,6 +767,8 @@ static int fx_io_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, sp
         size_t len = sp_str_byte_len(s);
 #ifdef IOCPARM_LEN
         size_t need = IOCPARM_LEN(req);
+#elif defined(_WIN32)
+        size_t need = 256;   /* the shim's requests encode no length */
 #else
         size_t need = _IOC_SIZE(req);   /* 0 for the old requests of Linux (TIOCGWINSZ is 0x5413): 256 at least, as CRuby takes there */
         if (need < 256) need = 256;

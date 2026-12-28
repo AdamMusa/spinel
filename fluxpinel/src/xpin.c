@@ -19,6 +19,10 @@ enum { FX_AS_FLUXPINEL, FX_AS_RUBY, FX_AS_IRB };
 /* the last part of argv[0], which names the command */
 static const char *fx_argv0_base(const char *argv0) {
   const char *slash = strrchr(argv0, '/');
+#ifdef _WIN32
+  const char *bs = strrchr(argv0, '\\');
+  if (bs > slash) slash = bs;
+#endif
   return slash ? slash + 1 : argv0;
 }
 
@@ -26,6 +30,11 @@ static int fx_invoked_as(const char *argv0) {
   const char *base = fx_argv0_base(argv0);
   if (!strcmp(base, "ruby")) return FX_AS_RUBY;
   if (!strcmp(base, "irb")) return FX_AS_IRB;
+#ifdef _WIN32
+  /* the copies of the binary that the Makefile makes there */
+  if (!strcasecmp(base, "ruby.exe")) return FX_AS_RUBY;
+  if (!strcasecmp(base, "irb.exe")) return FX_AS_IRB;
+#endif
   return FX_AS_FLUXPINEL;
 }
 

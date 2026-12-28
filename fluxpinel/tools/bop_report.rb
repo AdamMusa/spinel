@@ -23,12 +23,22 @@ TU_DIR = ENV.fetch("FX_TU_DIR", File.expand_path("../src", __dir__))
 RT_ARCHIVE = ENV.fetch("RT_ARCHIVE", "#{SPINEL}/lib/libspinel_rt.a")
 RT_CFLAGS = ENV.fetch("RT_CFLAGS", "").split
 RT_LIBS = ENV.fetch("RT_LIBS", "").split
+# Windows (MinGW-w64 gcc against the UCRT, under MSYS2): gcc, with
+# lib/win32 of spinel, the POSIX layer over Win32, ahead of MinGW's
+# headers and win32.mk's defines and code model (PLATFORM_FLAGS there); the
+# link takes the layer's import libraries, and crypt(3) and dladdr(3) are
+# the layer's own.
+WINDOWS = RUBY_PLATFORM.match?(/mingw|mswin/)
+CC = WINDOWS ? "gcc" : "cc"
+PLATFORM_CFLAGS = WINDOWS ? %W[-I#{SPINEL}/lib/win32 -D_FILE_OFFSET_BITS=64 -DWIN32_LEAN_AND_MEAN
+                               -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -mcmodel=small] : []
+PLATFORM_LIBS = WINDOWS ? %w[-lws2_32 -lbcrypt -lwinpthread] : []
 # A type mismatch that C only warns about is a wrong wrapper (a String
 # boxed from an sp_StrArray *), so these warnings are errors here.
 CFLAGS = %W[-std=gnu11 -O0 -fmax-errors=0 -DSP_INT_OVERFLOW_MODE_RAISE
             -Werror=incompatible-pointer-types -Werror=int-conversion
-            -Werror=implicit-function-declaration
-            -I#{TU_DIR} -I#{SPINEL}/lib -I#{SPINEL}/lib/regexp] + RT_CFLAGS
+            -Werror=implicit-function-declaration] + PLATFORM_CFLAGS +
+         %W[-I#{TU_DIR} -I#{SPINEL}/lib -I#{SPINEL}/lib/regexp] + RT_CFLAGS
 
 Row = Struct.new(:id, :row, :recv, :name, :variant, :status, :reason)
 
@@ -66,7 +76,7 @@ File.write(unit, <<~C)
 C
 
 # 1. compile errors
-log, = run("cc", *CFLAGS, "-I#{dir}", "-c", unit, "-o", File.join(dir, "gen.o"))
+log, = run(CC, *CFLAGS, "-I#{dir}", "-c", unit, "-o", File.join(dir, "gen.o"))
 File.write(File.join(dir, "compile.log"), log)
 # the first error of each wrapper, for bop_off.tsv
 errors = {}
@@ -89,10 +99,10 @@ offs = compile_fail.map { |id| "-DFX_BOP_OFF_#{id}" }
 # crypt(3) is in libSystem on macOS, with no libcrypt to name (the Makefile
 # leaves it out there too). dladdr(3), which the runtime's backtraces call,
 # is libdl's on glibc before 2.34: without it the link failed there.
-crypt_libs = RUBY_PLATFORM.include?("darwin") ? [] : ["-lcrypt"]
+crypt_libs = RUBY_PLATFORM.include?("darwin") || WINDOWS ? [] : ["-lcrypt"]
 crypt_libs << "-ldl" if RUBY_PLATFORM.include?("linux")
-log, ok = run("cc", *CFLAGS, "-I#{dir}", *offs, "-o", File.join(dir, "link_test"), unit, main_c,
-              RT_ARCHIVE, "-lm", *crypt_libs, *RT_LIBS)
+log, ok = run(CC, *CFLAGS, "-I#{dir}", *offs, "-o", File.join(dir, "link_test"), unit, main_c,
+              RT_ARCHIVE, "-lm", *crypt_libs, *RT_LIBS, *PLATFORM_LIBS)
 File.write(File.join(dir, "link.log"), log)
 link_fail = log.scan(/in function `fx_bop_(\d+)'/).map { |(id)| id.to_i }.uniq
 abort "link failed for another reason; see #{dir}/link.log" if !ok && link_fail.empty?
