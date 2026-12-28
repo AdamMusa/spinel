@@ -626,6 +626,7 @@ static int fx_ffi_sources_build(void) {
      FX_IMPLIB) -- a second copy linked into the DLL would keep tables of
      its own (descriptors, signal handlers) */
   fx_buf_add(&flags, " -shared -Wl,--export-all-symbols");
+  char *fx_ffi_implib = NULL; /* (after the source on the command line: the linker takes from an archive only what is wanted by then) */
   {
     char exe[MAX_PATH];
     DWORD n = GetModuleFileNameA(NULL, exe, sizeof exe);
@@ -636,10 +637,7 @@ static int fx_ffi_sources_build(void) {
         *slash = 0;
         const char *imp = sp_sprintf("%s/libfluxpinel.a", exe);
         if (access(imp, R_OK)) imp = sp_sprintf("%s/../fluxpinel/build/libfluxpinel.a", exe);
-        if (!access(imp, R_OK)) {
-          fx_buf_add(&flags, " ");
-          fx_buf_add_quoted(&flags, imp);
-        }
+        if (!access(imp, R_OK)) fx_ffi_implib = strdup(imp);
       }
     }
   }
@@ -679,6 +677,10 @@ static int fx_ffi_sources_build(void) {
         fx_buf_add(&cmd, " ");
         fx_buf_add_quoted(&cmd, c);
 #ifdef _WIN32
+        if (fx_ffi_implib) {
+          fx_buf_add(&cmd, " ");
+          fx_buf_add_quoted(&cmd, fx_ffi_implib);
+        }
         int st = fx_ffi_spawn_words(cmd.p, log);
 #else
         fx_buf_add(&cmd, " > ");
@@ -721,6 +723,9 @@ static int fx_ffi_sources_build(void) {
   }
   fx_ffi_sources_tail = &fx_ffi_sources;
   free(text.p), free(flags.p), free(cc), free(cflags);
+#ifdef _WIN32
+  free(fx_ffi_implib);
+#endif
   if (ok) fx_ffi_source_fail(NULL);
   return ok;
 #endif
