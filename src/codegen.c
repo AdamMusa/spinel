@@ -12725,7 +12725,7 @@ static void emit_fiber_full_bind(Compiler *c, FiberParams *f, Scope *encl, NameS
   int rst = nt_ref(nt, pn, "rest"), krs = nt_ref(nt, pn, "keyword_rest");
   int takes_kw = K > 0 || krs >= 0;
   int spread = P + O + Q > 1 || (rst >= 0 && P + O + Q > 0);
-  buf_printf(pb, "    sp_PolyArray *_fa = ({ sp_RbVal _rv = _fb->resumed_value; int _pn = _fb->pass_argc;"
+  buf_printf(pb, "    sp_PolyArray *_fa = ({ sp_RbVal _rv = SP_FB_RESUMED(_fb); int _pn = _fb->pass_argc;"
                  " _pn > 1 || (%s(_pn == 1 || _pn < 0) && _rv.tag == SP_TAG_OBJ && sp_poly_is_array_kind(_rv.cls_id))"
                  " ? sp_poly_to_poly_array(_rv)"
                  " : _pn == 0 || (_pn < 0 && _rv.tag == SP_TAG_NIL) ? sp_PolyArray_new()"
@@ -13043,7 +13043,7 @@ static void fiber_emit_body_prologue(FiberCtx *F, NameSet *fib_locals,
   Scope *encl = F->encl;
 
   if (fiber_has_capture(F)) {
-    buf_printf(pb, "    _fib_cap_%s *_fc = (_fib_cap_%s *)_fb->user_data;\n", F->fid, F->fid);
+    buf_printf(pb, "    _fib_cap_%s *_fc = (_fib_cap_%s *)sp_fiber_caps(_fb);\n", F->fid, F->fid);
     if (F->cap_cls) buf_puts(pb, "    sp_Class _sp_cls = _fc->self_cls;\n    (void)_sp_cls;\n");
     const char *svar = F->sv_self ? F->sv_self : "self";
     if (F->cap_self && F->self_boxed) {
@@ -13095,9 +13095,9 @@ static void fiber_emit_body_prologue(FiberCtx *F, NameSet *fib_locals,
       const char *bpn = rename_local(nm);
       LocalVar *blv = encl ? scope_local(encl, nm) : NULL;
       char ex[256];
-      snprintf(ex, sizeof ex, "(_fb->resumed_value.tag == SP_TAG_OBJ && sp_poly_is_array_kind(_fb->resumed_value.cls_id))"
-                              " ? sp_poly_index_poly(_fb->resumed_value, sp_box_int(%d)) : %s",
-               bi, bi == 0 ? "_fb->resumed_value" : "sp_box_nil()");
+      snprintf(ex, sizeof ex, "(SP_FB_RESUMED(_fb).tag == SP_TAG_OBJ && sp_poly_is_array_kind(SP_FB_RESUMED(_fb).cls_id))"
+                              " ? sp_poly_index_poly(SP_FB_RESUMED(_fb), sp_box_int(%d)) : %s",
+               bi, bi == 0 ? "SP_FB_RESUMED(_fb)" : "sp_box_nil()");
       int typed = F->is_thread && emit_thread_param_unbox(c, blv, bpn, ex, pb);
       if (!typed) buf_printf(pb, "    sp_RbVal lv_%s = %s;\n    SP_GC_ROOT_RBVAL(lv_%s);\n", bpn, ex, bpn);
       emit_fiber_param_cell_if_needed(c, blv, &F->caps, nm, bpn, typed, pb);
@@ -13108,7 +13108,7 @@ static void fiber_emit_body_prologue(FiberCtx *F, NameSet *fib_locals,
     LocalVar *rlv = encl ? scope_local(encl, F->bp_rest) : NULL;
     int boxed = rlv && rlv->type == TY_POLY;
     buf_printf(pb, boxed ? "    sp_RbVal lv_%s = sp_box_nullable_obj((void *)" : "    sp_PolyArray *lv_%s = ", bpn);
-    buf_printf(pb, "({ sp_RbVal _rv = _fb->resumed_value; int _pn = _fb->pass_argc;"
+    buf_printf(pb, "({ sp_RbVal _rv = SP_FB_RESUMED(_fb); int _pn = _fb->pass_argc;"
                    " _pn > 1 ? sp_poly_to_poly_array(_rv)"
                    " : _pn == 0 || (_pn < 0 && _rv.tag == SP_TAG_NIL) ? sp_PolyArray_new()"
                    " : (_pn < 0 && _rv.tag == SP_TAG_OBJ && sp_poly_is_array_kind(_rv.cls_id))"
@@ -13125,7 +13125,7 @@ static void fiber_emit_body_prologue(FiberCtx *F, NameSet *fib_locals,
     const char *bpn = rename_local(F->bp0);
     if (F->as_gen) buf_printf(pb, "    sp_RbVal lv_%s = sp_box_obj((void *)_fb, SP_BUILTIN_YIELDER);\n", bpn);
     LocalVar *blv = encl ? scope_local(encl, F->bp0) : NULL;
-    const char *first = "_fb->pass_argc > 1 ? sp_poly_index_poly(_fb->resumed_value, sp_box_int(0)) : _fb->resumed_value";
+    const char *first = "_fb->pass_argc > 1 ? sp_poly_index_poly(SP_FB_RESUMED(_fb), sp_box_int(0)) : SP_FB_RESUMED(_fb)";
     int typed = !F->as_gen && F->is_thread && emit_thread_param_unbox(c, blv, bpn, first, pb);
     if (!F->as_gen && !typed) buf_printf(pb, "    sp_RbVal lv_%s = %s;\n", bpn, first);
     if (!typed) buf_printf(pb, "    SP_GC_ROOT_RBVAL(lv_%s);\n", bpn);
@@ -13241,7 +13241,7 @@ static void fiber_emit_creation(const FiberCtx *F, int size_node, Buf *b) {
       buf_printf(g_pre, "SP_GC_ROOT(_t%d);\n", tf);
     }
     emit_indent(g_pre, g_indent);
-    if (sl) buf_printf(g_pre, "_fib_cap_%s *_t%d = (_fib_cap_%s *)_t%d->user_data;\n", F->fid, tc, F->fid, tf);
+    if (sl) buf_printf(g_pre, "_fib_cap_%s *_t%d = (_fib_cap_%s *)sp_sfiber_caps(_t%d);\n", F->fid, tc, F->fid, tf);
     else buf_printf(g_pre, "_fib_cap_%s *_t%d = (_fib_cap_%s *)sp_gc_alloc(sizeof(_fib_cap_%s), NULL, _fib_cap_scan_%s);\n",
                     F->fid, tc, F->fid, F->fid, F->fid);
     /* (captures inside the fiber's allocation are no object of their own: the fiber's root holds them) */
