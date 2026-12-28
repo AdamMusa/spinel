@@ -615,8 +615,19 @@ static inline void *sp_slab_take(sp_slab_worker *wk, int cls, sp_slab_chunk *ch,
   return NULL;
 }
 
+/* What a worker has asked of a class before the class has a chunk of its
+   own, in bytes. Until a chunk's worth, the blocks are malloc's: a program
+   touches most of the classes at start, a few blocks in many of them, and a
+   chunk each was a 16 KB page each (a server worker started with 25 of
+   them, three quarters empty, where malloc packs the same blocks into a
+   page or two). A class that asks for a chunk's worth gets its chunk, and
+   every allocation after takes the slab as before; the fast path is not
+   touched, as a class with no chunk has no run. */
+static uint32_t sp_slab_pre_bytes[SP_SLAB_NWK][SP_SLAB_NCLS];
+
 /* The slow path: the worker's current chunk for this class has no slot. NULL
-   when the reservation is exhausted, and the caller mallocs. */
+   when the reservation is exhausted, or while the class has asked for less
+   than a chunk's worth (sp_slab_pre_bytes), and the caller mallocs. */
 static SP_NOINLINE void *sp_slab_refill(sp_slab_worker *wk, int cls, unsigned csize, int payload) {
   sp_slab_chunk *ch;
   void *p = NULL;
@@ -646,6 +657,11 @@ static SP_NOINLINE void *sp_slab_refill(sp_slab_worker *wk, int cls, unsigned cs
     if (p) break;
   }
   if (!ch) {
+    uint32_t *pre = &sp_slab_pre_bytes[wk - sp_slab_wk][cls];
+    if (*pre < SP_SLAB_CHUNK) {
+      if (*pre + csize <= SP_SLAB_CHUNK) { *pre += csize; return NULL; }
+      *pre = SP_SLAB_CHUNK;   /* a chunk's worth asked: from here on the slab's */
+    }
     SP_SLAB_LOCK();
     if (!sp_slab_empty && !sp_slab_next_arena()) { SP_SLAB_UNLOCK(); return NULL; }
     ch = sp_slab_empty;
