@@ -16859,6 +16859,7 @@ void emit_stmt(Compiler *c, int id, Buf *b, int indent) {
   if (g_rw_on) { rw_label_stmt(c, id, b); g_rw_void_site = id; }
   size_t at = b->len;
   emit_stmt_held(c, id, b, indent);
+  if (g_rw_on && (nt_kind(c->nt, id) == NK_CallNode || nt_kind(c->nt, id) == NK_YieldNode)) rw_stmt_post_check(c, id, b);
   /* (in a transformed function, a statement with no site label of its own whose text roots a temp with a cleanup
      -- SP_GC_ROOT -- keeps it in braces: a later site's label in the same block would be in its scope, and the
      rewind's goto may not jump past its initialization) */

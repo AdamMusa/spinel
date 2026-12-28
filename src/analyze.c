@@ -38000,7 +38000,7 @@ int make_yield_proc_forms(Compiler *c) {
   ANameHash park_names; memset(&park_names, 0, sizeof park_names);
   if (g_stackless_fibers) {
     NT_FOREACH_KIND(nt, NK_CallNode, pid)
-      if (nt_int(nt, pid, "park_pf", 0) && nt_str(nt, pid, "name")) anh_add(&park_names, nt_str(nt, pid, "name"));
+      if (nt_int(nt, pid, "park_pf", 0) && nt_str(nt, pid, "name")) anh_add(&park_names, nt_str(nt, pid, "name"));   /* (1, or 2: a candidate) */
     g_pf_park_names = &park_names;
   }
   int made = 0, n0 = c->nscopes;

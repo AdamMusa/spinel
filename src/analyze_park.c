@@ -708,7 +708,8 @@ static int pk_is_blk_param_read(PK *p, int n) {
   int s = p->c->nscope[n];
   if (s < 0 || s >= p->ns) return 0;
   const char *bp = p->c->scopes[s].blk_param, *nm = nt_str(p->nt, n, "name");
-  return bp && bp[0] && nm && sp_streq(bp, nm);
+  /* (the method's own read: one in a proc of its body is that proc's run of the block, a call of its own) */
+  return bp && bp[0] && nm && sp_streq(bp, nm) && pk_owner(p, n) == s;
 }
 
 static void pk_build(PK *p) {
@@ -976,7 +977,9 @@ static void pk_build(PK *p) {
           /* (the source's run of its &block: the clone runs the procs its own &block holds) */
           const char *bp = c->scopes[pc].blk_param;
           int v = bp && bp[0] ? pk_var(p, 'L', pc, bp) : -1;
-          if (v >= 0) { for (int i = 0; i < p->vn[v]; i++) pk_edge(p, pc, p->ns + p->vset[v][i], p->es[e]); continue; }
+          if (v >= 0 && p->vn[v] > 0 && !p->vunk[v]) { for (int i = 0; i < p->vn[v]; i++) pk_edge(p, pc, p->ns + p->vset[v][i], p->es[e]); continue; }
+          /* (none known yet, or not all: any proc that escapes, the pool) */
+          if (v >= 0) { pk_edge(p, pc, p->procs, p->es[e]); continue; }
         }
         pk_edge(p, pc, to, p->es[e]);
       }
@@ -1030,6 +1033,19 @@ static void pk_closure(PK *p, int root, const unsigned char *cut, const int *off
   while (h < t) { int v = q[h++]; for (int k = roff[v]; k < roff[v + 1]; k++) if (!cut[reid[k]] && !p->ebk[reid[k]] && !mp[radj[k]]) { mp[radj[k]] = 1; q[t++] = radj[k]; } }
   /* (bit 2: transformable only because a proc its own &block holds parks) */
   for (int e = 0; e < p->ne; e++) if (!cut[e] && p->ebk[e] && (mp[p->et[e]] & 1) && !(mp[p->ef[e]] & 1)) mp[p->ef[e]] |= 2;
+  /* ...and a function whose call hands a block on to a method that may park (bit 1 or 2): that method's park, through
+     the block, unwinds through this function's frame too -- where the block runs only inside a proc of the method's
+     own (`wrap { blk.call }`), no own-&block edge says so. To a fixpoint: its callers that hand it a block likewise. */
+  for (int round = 0, grew = 1; grew && round < 64; round++) {
+    grew = 0;
+    for (int e = 0; e < p->ne; e++) {
+      if (cut[e] || p->ebk[e]) continue;
+      int f = p->ef[e], g = p->et[e], n = p->es[e];
+      if (f < 0 || f >= p->nv || g < 0 || g >= p->nv || mp[f] || !mp[g] || n < 0) continue;
+      if (nt_kind(p->nt, n) != NK_CallNode || nt_ref(p->nt, n, "block") < 0) continue;
+      mp[f] |= 2; grew = 1;
+    }
+  }
   h = t = 0; q[t++] = root; re[root] = 1;
   while (h < t) { int v = q[h++]; for (int k = off[v]; k < off[v + 1]; k++) if (!cut[eid[k]] && !re[adj[k]]) { re[adj[k]] = 1; q[t++] = adj[k]; } }
   int f = 0, sc = 0;
@@ -1496,7 +1512,8 @@ static int pl_site_stmt(PK *p, int n, int root) {
     /* (a block literal is made again by a re-issue, with new cells: refused; `&x` of a plain read passes the same
        Proc again -- desugar_park_hoist makes a literal one so) */
     if (bk >= 0 && !(nt_kind(nt, bk) == NK_BlockArgumentNode && pl_pure(nt, nt_ref(nt, bk, "expression")) &&
-                     nt_ref(nt, bk, "expression") >= 0)) return -1;
+                     nt_ref(nt, bk, "expression") >= 0) &&
+        !(nt_kind(nt, bk) == NK_BlockNode && nt_int(nt, n, "park_pf", 0))) return -1;
     /* (nor one whose target the C splices into the caller: its yields are no sites of their own there; a park_pf call
        runs the clone instead, pk_targets) */
     if (bk >= 0) {
@@ -1697,7 +1714,10 @@ void an_park_plan(Compiler *c) {
       if (o < 0 || o >= p.procs || !cand[o]) continue;
       if (nt_kind(p.nt, n) != NK_CallNode && nt_kind(p.nt, n) != NK_YieldNode) continue;
       int is_site = nt_kind(p.nt, n) == NK_CallNode && (pk_is_fiber_yield(p.nt, n) || pk_in_list(g_park_seeds, nt_str(p.nt, n, "name")));
-      for (int k = off[o]; k < off[o + 1] && !is_site; k++) if (p.es[eid[k]] == n && (mp[adj[k]] & 1)) is_site = 1;
+      int hands_blk = nt_kind(p.nt, n) == NK_CallNode && nt_ref(p.nt, n, "block") >= 0;
+      /* (a call that hands a block on to a method that may park through it, bit 2, is one as well: pk_mark_park) */
+      for (int k = off[o]; k < off[o + 1] && !is_site; k++)
+        if (p.es[eid[k]] == n && !cut[eid[k]] && ((mp[adj[k]] & 1) || (hands_blk && !p.ebk[eid[k]] && mp[adj[k]]))) is_site = 1;
       if (!is_site) continue;
       if (c->nscope[n] != (o < p.ns ? o : c->nscope[p.blk_node[o - p.ns]])) { why = "a site in code spliced from another method"; why_at = n; break; }
       int body = o < p.ns ? c->scopes[o].body : nt_ref(p.nt, p.blk_node[o - p.ns], "body");
@@ -1708,7 +1728,9 @@ void an_park_plan(Compiler *c) {
          record too (where the park reaches it only through that block, the graph may not say so) */
       if (nt_kind(p.nt, n) == NK_CallNode && nt_ref(p.nt, n, "block") >= 0) {
         int cnt = pk_targets(&p, n), bad = 0;
-        for (int t = 0; t < cnt && !bad; t++) if (p.tbuf[t] >= 0 && p.tbuf[t] < p.ns && !cand[p.tbuf[t]]) bad = 1;
+        for (int t = 0; t < cnt && !bad; t++) if (p.tbuf[t] >= 0 && p.tbuf[t] < p.ns && !cand[p.tbuf[t]]) {
+          bad = 1;
+        }
         if (bad) { why = "a call that hands its block to a method the transform does not keep a record of"; why_at = n; break; }
       }
       if (site_of[st]) { why = "two sites in one statement"; why_at = n; break; }
@@ -1788,7 +1810,8 @@ static int ph_plain(const NodeTable *nt, int n) {
   }
 }
 static int pi_call(Compiler *c, NodeTable *nt, int recv, const char *name, int arg, int like);
-static ANameHash *ph_names_cur;   /* (the names of desugar_park_hoist's run, for ph_branch_write) */
+static ANameHash *ph_names_cur;
+static ANameHash *ph_bi_defs;   /* (names the builtin library defines: a call of one with a block keeps its literal) */   /* (the names of desugar_park_hoist's run, for ph_branch_write) */
 static int ph_stmts(Compiler *c, NodeTable *nt, ANameHash *names, int st, int blk);
 /* a call's operands in the order Ruby evaluates them: its receiver, its arguments, a keyword hash's values (a plain
    key each); 0 where one cannot move (a splat, a block argument, forwarding, a double splat) */
@@ -1914,7 +1937,7 @@ static int ph_branch_write(Compiler *c, NodeTable *nt, int w, int ifn, int first
     nb[bc - 1] = nw;
     nt_node_set_arr(nt, st, "body", nb, bc);
     free(nb);
-    for (int round = 0; round < 16; round++) if (!ph_stmts(c, nt, ph_names_cur, st, blk)) break;
+    for (int round = 0; ph_names_cur && round < 16; round++) if (!ph_stmts(c, nt, ph_names_cur, st, blk)) break;
   }
   return 1;
 }
@@ -2376,22 +2399,6 @@ static int ph_stmts(Compiler *c, NodeTable *nt, ANameHash *names, int st, int bl
       const int *rv = ra >= 0 ? nt_arr(nt, ra, "arguments", &rc) : NULL;
       if (rc == 1 && ph_operand_holder(nt, rv[0])) call = rv[0];
     }
-    /* a call that may park with a block literal: the block made once, ahead of it */
-    if (call >= 0 && nt_kind(nt, call) == NK_CallNode && nt_ref(nt, call, "block") >= 0 &&
-        nt_kind(nt, nt_ref(nt, call, "block")) == NK_BlockNode) {
-      const char *cn = nt_str(nt, call, "name");
-      size_t cl = cn ? strlen(cn) : 0;
-      int ident = cn && cl && (cn[0] == '_' || (cn[0] >= 'a' && cn[0] <= 'z') || (cn[0] >= 'A' && cn[0] <= 'Z')) && cn[cl - 1] != '=';
-      if (ident && anh_has(names, cn) && !sp_streq(cn, "proc") && !sp_streq(cn, "lambda") && !sp_streq(cn, "new") &&
-          !sp_streq(cn, "loop")) {
-        int w = ph_block_out(c, nt, call, blk);
-        if (w >= 0) {
-          SP_VEC_ENSURE(nb, cnb, nnb + 1, 16);
-          nb[nnb++] = w;
-          changed++;
-        }
-      }
-    }
     PhOp ops[24]; int nops = 0, upto = -1;
     if (call >= 0 && (nt_kind(nt, call) == NK_ArrayNode || nt_ref(nt, call, "block") < 0 ||
                       nt_kind(nt, nt_ref(nt, call, "block")) == NK_BlockArgumentNode) && ph_ops(nt, call, ops, 24, &nops)) {
@@ -2472,14 +2479,20 @@ int desugar_park_hoist(Compiler *c) {
   ANameHash names; memset(&names, 0, sizeof names);
   ph_park_names(nt, &names);
   ph_names_cur = &names;
+  ANameHash bidefs; memset(&bidefs, 0, sizeof bidefs);
+  NT_FOREACH_KIND(nt, NK_DefNode, d) {
+    const char *dn = nt_str(nt, d, "name");
+    if (dn && nt_int(nt, d, "node_bi", 0) && !anh_has(&bidefs, dn)) anh_add(&bidefs, dn);
+  }
+  ph_bi_defs = &bidefs;
   int changed = 0, nprog = 0;
   /* (every file's program: a required file's tree is a program of its own) */
   { int np = 0; const int *pv = nt_nodes_of_kind(nt, NK_ProgramNode, &np);
     int *progs = sp_xmalloc(sizeof(int) * (size_t)(np > 0 ? np : 1)); memcpy(progs, pv, sizeof(int) * (size_t)np); nprog = np;
     for (int i = 0; i < nprog; i++) changed += ph_walk(c, nt, &names, progs[i], -1, 0);
     free(progs); }
-  ph_names_cur = NULL;
-  anh_free(&names);
+  ph_names_cur = NULL; ph_bi_defs = NULL;
+  anh_free(&names); anh_free(&bidefs);
   return changed;
 }
 
@@ -2723,6 +2736,83 @@ static int pi_rewrite(Compiler *c, NodeTable *nt, ANameHash *names, int st, int 
   (void)st; (void)i; (void)s;
   return 1;
 }
+/* may code n park, on the settled types: a Fiber.yield, a yield where yields may, or a call of a name that may whose
+   receiver is the program's object (or not known) -- a builtin's (an Array's <<) does not */
+static unsigned char g_pi_seen[8192];   /* (the methods a pi_parks query has gone into) */
+static int pi_parks(Compiler *c, const NodeTable *nt, ANameHash *names, int n, int depth) {
+  if (n < 0 || depth > 400) return 0;
+  NodeKind k = nt_kind(nt, n);
+  if (k == NK_DefNode) return 0;
+  if (k == NK_YieldNode && anh_has(names, "__yield__")) return 1;
+  if (k == NK_CallNode) {
+    const char *nm = nt_str(nt, n, "name");
+    if (pk_is_fiber_yield(nt, n)) return 1;
+    if (nm && anh_has(names, nm)) {
+      int recv = nt_ref(nt, n, "receiver");
+      if (recv < 0 || nt_kind(nt, recv) == NK_SelfNode) return 1;
+      /* (a receiver of no known class does not count: a missed block keeps its literal and its fiber a stack, where a
+         wrong one could reach a method the C cannot hand a Proc) */
+      TyKind rt = infer_type(c, recv);
+      if (rt == TY_PROC) return 1;
+      if (ty_is_object(rt)) {
+        /* (the method the receiver's class runs: its own body may park, an attribute's cannot) */
+        int mi = call_target(c, n, ty_object_class(rt), nm, 0, NULL);
+        if (mi < 0) return 1;
+        const Scope *m = &c->scopes[mi];
+        int body = m->def_node >= 0 ? nt_ref(nt, m->def_node, "body") : -1;
+        /* (its body by the same test, each method once a query) */
+        if (body >= 0 && mi < (int)(sizeof g_pi_seen) * 8 && !(g_pi_seen[mi >> 3] & (1u << (mi & 7)))) {
+          g_pi_seen[mi >> 3] |= (unsigned char)(1u << (mi & 7));
+          if (pi_parks(c, nt, names, body, depth + 1)) return 1;
+        }
+        else if (body >= 0 && mi >= (int)(sizeof g_pi_seen) * 8 && ph_reaches(nt, body, names, 0)) return 1;
+      }
+    }
+  }
+  int ch;
+  for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); ) if (pi_parks(c, nt, names, ch, depth + 1)) return 1;
+  return 0;
+}
+/* desugar_park_iters' walks: 0 marks the calls a block that may park is handed to (park_pf, for the clones), 1 makes
+   their blocks once ahead of them where the target's clone came, and unmarks the others */
+static int g_pi_mode = 1;
+int make_yield_proc_forms(Compiler *c);   /* (analyze.c) */
+static int pi_yield_in_block(const NodeTable *nt, int n, int in_blk, int depth) {
+  if (n < 0 || depth > 400) return 0;
+  NodeKind k = nt_kind(nt, n);
+  if (k == NK_DefNode) return 0;
+  if (k == NK_YieldNode && in_blk) return 1;
+  int inner = in_blk || k == NK_BlockNode || k == NK_LambdaNode;
+  int ch;
+  for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); ) if (pi_yield_in_block(nt, ch, inner, depth + 1)) return 1;
+  return 0;
+}
+static int pi_block_target_ok(Compiler *c, NodeTable *nt, ANameHash *names, int call) {
+  if (nt_kind(nt, call) != NK_CallNode || nt_int(nt, call, "node_bi", 0) || nt_int(nt, call, "park_pf", 0) == 1) return 0;
+  int bk = nt_ref(nt, call, "block");
+  if (bk < 0 || nt_kind(nt, bk) != NK_BlockNode) return 0;
+  memset(g_pi_seen, 0, sizeof g_pi_seen);
+  if (!pi_parks(c, nt, names, nt_ref(nt, bk, "body"), 0)) return 0;
+  const char *nm = nt_str(nt, call, "name");
+  if (!nm || sp_streq(nm, "proc") || sp_streq(nm, "lambda") || sp_streq(nm, "loop") || sp_streq(nm, "new")) return 0;
+  int recv = nt_ref(nt, call, "receiver"), cls;
+  if (recv < 0 || nt_kind(nt, recv) == NK_SelfNode) cls = comp_scope_of(c, call)->class_id;
+  else {
+    TyKind rt = infer_type(c, recv);
+    if (!ty_is_object(rt)) return 0;
+    cls = ty_object_class(rt);
+  }
+  int mi = call_target(c, call, cls, nm, 0, NULL);
+  if (mi < 0 && (recv < 0 || nt_kind(nt, recv) == NK_SelfNode)) mi = call_target(c, call, -1, nm, CT_TOP, NULL);   /* (a top-level method's) */
+  if (mi < 0 || mi >= c->nscopes) return 0;
+  const Scope *m = &c->scopes[mi];
+  if (m->def_node < 0 || nt_int(nt, m->def_node, "node_bi", 0)) return 0;
+  if (!(m->yields || (m->blk_param && m->blk_param[0]))) return 0;
+  /* (a yielding method runs a given Proc by its proc-form clone: the pass's second walk takes a call only where the
+     clone came -- a splice of a block-driving one takes no Proc) */
+  if (g_pi_mode == 1 && m->yields && comp_scope_pf_clone(c, m) < 0) return 0;
+  return 1;
+}
 static int pi_stmts(Compiler *c, NodeTable *nt, ANameHash *names, int st, int outer) {
   int bc = 0;
   nt_arr(nt, st, "body", &bc);
@@ -2737,7 +2827,32 @@ static int pi_stmts(Compiler *c, NodeTable *nt, ANameHash *names, int st, int ou
     int call = -1, wr = -1;
     if (sk == NK_CallNode) call = s;
     else if (sk == NK_LocalVariableWriteNode && nt_int(nt, s, "depth", 0) == 0 && nt_kind(nt, nt_ref(nt, s, "value")) == NK_CallNode) { call = nt_ref(nt, s, "value"); wr = s; }
-    if (call >= 0 && pi_rewrite(c, nt, names, st, i, s, call, wr, used, outer, &nb, &nnb, &cnb)) { changed++; continue; }
+    if (call >= 0 && g_pi_mode == 1 && pi_rewrite(c, nt, names, st, i, s, call, wr, used, outer, &nb, &nnb, &cnb)) { changed++; continue; }
+    /* a call of a program method that runs its block, the block one that may park: the block made once ahead of
+       it (`t = proc { ... }; m(&t)`), the call running m's proc-form clone (park_pf); on the settled types, so the
+       method is the program's own (a builtin's, or a name only a builtin defines, keeps its literal) */
+    if (call < 0 && sk == NK_ReturnNode) {
+      int ra = nt_ref(nt, s, "arguments"), rc = 0;
+      const int *rv = ra >= 0 ? nt_arr(nt, ra, "arguments", &rc) : NULL;
+      if (rc == 1 && nt_kind(nt, rv[0]) == NK_CallNode) call = rv[0];
+    }
+    if (call >= 0 && g_pi_mode == 0 && nt_kind(nt, call) == NK_CallNode && pi_block_target_ok(c, nt, names, call)) {
+      nt_node_set_int(nt, call, "park_pf", 2);   /* (a candidate: the clones are made for its name) */
+      SP_VEC_ENSURE(nb, cnb, nnb + 1, 16);
+      nb[nnb++] = s;
+      continue;
+    }
+    if (call >= 0 && g_pi_mode == 1 && nt_kind(nt, call) == NK_CallNode && nt_int(nt, call, "park_pf", 0) == 2) {
+      nt_node_set_int(nt, call, "park_pf", 0);
+      if (!pi_block_target_ok(c, nt, names, call)) { SP_VEC_ENSURE(nb, cnb, nnb + 1, 16); nb[nnb++] = s; continue; }
+      int w = ph_block_out(c, nt, call, outer);
+      if (w >= 0) {
+        SP_VEC_ENSURE(nb, cnb, nnb + 2, 16);
+        nb[nnb++] = w; nb[nnb++] = s;
+        changed++;
+        continue;
+      }
+    }
     SP_VEC_ENSURE(nb, cnb, nnb + 1, 16);
     nb[nnb++] = s;
   }
@@ -2764,11 +2879,20 @@ int desugar_park_iters(Compiler *c) {
   NodeTable *nt = (NodeTable *)c->nt;
   ANameHash names; memset(&names, 0, sizeof names);
   ph_park_names(nt, &names);
+  /* (the helpers it shares with desugar_park_hoist read the names there too: ph_branch_write) */
+  ANameHash *sv_names = ph_names_cur;
+  ph_names_cur = &names;
   int changed = 0, np = 0;
   const int *pv = nt_nodes_of_kind(nt, NK_ProgramNode, &np);
   int *progs = sp_xmalloc(sizeof(int) * (size_t)(np > 0 ? np : 1)); memcpy(progs, pv, sizeof(int) * (size_t)np);
+  /* (the calls a parking block is handed to, marked; their methods' clones made; then the rewrites) */
+  g_pi_mode = 0;
+  for (int i = 0; i < np; i++) pi_walk(c, nt, &names, progs[i], -1, 0);
+  make_yield_proc_forms(c);
+  g_pi_mode = 1;
   for (int i = 0; i < np; i++) changed += pi_walk(c, nt, &names, progs[i], -1, 0);
   free(progs);
+  ph_names_cur = sv_names;
   anh_free(&names);
   return changed;
 }

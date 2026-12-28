@@ -11471,6 +11471,17 @@ static void rw_end(Compiler *c, Buf *b, const char *ret_stmt, int def_node) {
   (void)c; (void)def_node;
   rw_pop();
 }
+/* (codegen_stmt.c) a statement that is a site itself (a bare call or yield) whose emitter took no path the wrappers
+   are on (emit_expr_mode, emit_boxed): the unwind test after it -- its value is not used */
+int rw_stmt_post_check(Compiler *c, int id, Buf *b) {
+  int k = park_site_index(c, id);
+  if (!k || k >= (int)sizeof g_rw_wrapped || g_rw_wrapped[k]) return 0;
+  g_rw_wrapped[k] = 1;
+  if (k > g_rw_max) g_rw_max = k;
+  g_rw_site_node[k] = id;
+  buf_printf(b, "  if (SP_UNLIKELY(sp_rw == SP_RW_UNWIND)) { _sp_site = %d; goto _sp_spill; }\n", k);
+  return 1;
+}
 /* (codegen_stmt.c) a statement a site's call is re-issued from */
 void rw_label_stmt(Compiler *c, int id, Buf *b) {
   if (park_is_region(c, id)) {
