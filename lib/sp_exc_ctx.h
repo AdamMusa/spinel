@@ -118,6 +118,7 @@ typedef struct sp_exc_ctx {
   struct sp_exc_ctx *hash_next;
   int hash_linked;
   sp_poly_recur_frame *rrf; int rrn, rrcap;  /* sp_poly_recur_stack prefix [0..sp_poly_recur_top) */
+  struct sp_sl_rec *sl_top;          /* sp_sl_top: the stackless resumes in progress on the fiber's stack */
   int live;                          /* 1 from sp_exc_ctx_load until the next sp_exc_ctx_save:
                                         the fiber is running and its handler state lives in
                                         the worker's globals, so what is here is a stale copy
@@ -190,10 +191,18 @@ static inline void sp_re_unwind_to(void *top) {
 #ifdef SP_CEXT
 extern SP_TLS sp_cext_arena_mark sp_exc_cextmark[SP_EXC_STACK_MAX];
 #endif
+/* The stackless fiber resumes in progress on this stack, innermost first (lib/sp_fiber.c's sp_sfiber_resume): each
+   records sp_exc_top at the resume, so a landing in a handler armed before it (an index below that depth) jumps over
+   the resume, and sp_sl_land_hook ends those fibers there -- in place of a setjmp at each resume. The list is the
+   stack's own: the exception context carries it across stackful switches. */
+typedef struct sp_sl_rec { struct sp_sl_rec *prev; int depth; } sp_sl_rec;
+extern SP_TLS sp_sl_rec *sp_sl_top;
+extern void (*sp_sl_land_hook)(int landing);
 /* Called immediately before every longjmp into sp_exc_stack: the landing frame
    is the one on top, and the walk frames pushed since it armed are about to be
    jumped over, so give the path back the depth that frame recorded. */
 static inline void sp_poly_recur_unwind(void) {
+  if (SP_UNLIKELY(sp_sl_top != NULL) && sp_sl_top->depth >= sp_exc_top) sp_sl_land_hook(sp_exc_top - 1);
 #ifdef SP_CEXT
   if (sp_exc_top > 0) sp_cext_arena_restore(sp_exc_cextmark[sp_exc_top - 1]);
 #endif

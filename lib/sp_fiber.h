@@ -104,7 +104,11 @@ void sp_fiber_release_stack(sp_Fiber *f);
    root fiber it is initialized to stays a shared static until per-worker root
    fibers land with the workers.) */
 extern SP_TLS sp_Fiber *sp_fiber_current;
-/* Fiber.current: a stackless fiber running on the current fiber's stack, else that fiber */
+/* Fiber.current: a stackless fiber running on the current fiber's stack, else that fiber.
+   From C, which to read: sp_fiber_running() is the fiber the Ruby code sees as Fiber.current (a stackless fiber
+   included) -- the one to keep as a park's waiter and to hand back to sp_Fiber_resume. sp_fiber_current is the
+   fiber whose stack is running: a stackless fiber never is one (it runs on its resumer's stack, which stays
+   sp_fiber_current), so it names the stack's owner, never a stackless waiter. */
 #define sp_fiber_running() ((sp_sfiber_cur && sp_sfiber_owner == sp_fiber_current) ? sp_sfiber_cur : sp_fiber_current)
 /* asking_name for a thread whose sp_fiber_current is NULL */
 extern SP_TLS unsigned char sp_main_asking_name;

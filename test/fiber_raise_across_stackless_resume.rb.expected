@@ -1,0 +1,11 @@
+:inner_parked
+[:caught, "inner failed", false]
+[:dead, "attempt to resume a terminated fiber"]
+:i2_parked
+[:outer_caught, "i2 failed"]
+:outer_done
+false
+:deep_parked
+[:outside, "d2 failed", false]
+true
+[1, 2, 3]

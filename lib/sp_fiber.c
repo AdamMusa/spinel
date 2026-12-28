@@ -242,6 +242,11 @@ void *sp_exc_ctx_new(void);
 void sp_exc_ctx_free(void *p);
 void sp_exc_ctx_save(void *p);
 void sp_exc_ctx_load(void *p);
+/* the stackless resumes in progress on this stack (lib/sp_exc_ctx.h, which this file does not include) */
+typedef struct sp_sl_rec { struct sp_sl_rec *prev; int depth; } sp_sl_rec;
+extern SP_TLS sp_sl_rec *sp_sl_top;
+extern void (*sp_sl_land_hook)(int landing);
+extern SP_TLS volatile int sp_exc_top;
 void *sp_re_slot_new(void);   /* sp_re.c: a fiber's own `$~` */
 void sp_re_slot_free(void *p);
 void sp_re_slot_save(void *p);
@@ -1621,6 +1626,7 @@ static void sp_fiber_slots_enter(sp_Fiber *f, sp_Fiber *prev) {
   sp_thread_slots_publish(f->slots_in);
 }
 static sp_RbVal sp_sfiber_resume(sp_Fiber *f, sp_RbVal val);
+static void sp_sfiber_land(int landing);
 sp_RbVal sp_Fiber_resume(sp_Fiber*f,sp_RbVal val){if(f->stackless)return sp_sfiber_resume(f,val);SP_GC_ROOT_RBVAL(val);SP_GC_ROOT(f);sp_fiber_check_thread(f);sp_fiber_check_resume(f);f->resumed_value=val;sp_Fiber*prev=sp_fiber_current;sp_fiber_re_switch(prev,f,1);sp_fiber_save_roots(prev);sp_fiber_restore_roots(f);if(!prev->exc_ctx)prev->exc_ctx=sp_exc_ctx_new();sp_exc_ctx_save(prev->exc_ctx);sp_exc_ctx_load(f->exc_ctx);f->resumer=prev;sp_fiber_slots_enter(f,prev);sp_fiber_current=f;SP_TSAN_SET_CALLER(f,prev);SP_TSAN_SWITCH(f);if(f->state==0){f->state=1;sp_ctx_make(&f->ctx,f->stack+sp_fiber_guard(),f->stack_size,sp_fiber_trampoline);sp_ctx_swap(&f->caller_ctx,&f->ctx);}
 else{f->state=1;sp_ctx_swap(&f->caller_ctx,&f->ctx);}f->resumer=NULL;sp_fiber_re_switch(f,prev,0);sp_exc_ctx_save(f->exc_ctx);sp_exc_ctx_load(prev->exc_ctx);if(f->state!=3)sp_fiber_save_roots(f);sp_fiber_restore_roots(prev);sp_fiber_current=prev;sp_thread_slots_publish(prev->slots_in);sp_fiber_reap_dead();if(f->raised){f->raised=0;const char*rc=f->raised_cls;const char*rm=f->raised_msg;void*ro=f->raised_obj;f->raised_cls=NULL;f->raised_msg=NULL;f->raised_obj=NULL;sp_fiber_reraise(rc,rm,ro);}return f->yielded_value;}
 /* Fiber.yield is only valid inside a fiber entered via #resume. The root fiber
@@ -1827,6 +1833,7 @@ sp_Fiber *sp_Fiber_new_stackless(void (*body)(sp_Fiber *)) {
   memset(f, 0, SP_FIBER_SLIM);
   f->uid = SP_ATOMIC_ADD_FETCH(&sp_fiber_uid_next, 1, __ATOMIC_RELAXED);
   f->stackless = 1;
+  sp_sl_land_hook = sp_sfiber_land;
   f->state = 0; f->body = body;
   f->yielded_value = sp_box_nil(); f->resumed_value = sp_box_nil();
   f->pass_argc = -1;
@@ -1841,6 +1848,7 @@ sp_Fiber *sp_Fiber_new_stackless_cap(void (*body)(sp_Fiber *), size_t cap_size, 
   memset(f, 0, total);
   f->uid = SP_ATOMIC_ADD_FETCH(&sp_fiber_uid_next, 1, __ATOMIC_RELAXED);
   f->stackless = 1;
+  sp_sl_land_hook = sp_sfiber_land;
   f->state = 0; f->body = body;
   f->yielded_value = sp_box_nil(); f->resumed_value = sp_box_nil();
   f->pass_argc = -1;
@@ -1867,6 +1875,20 @@ static sp_RbVal sp_sfiber_yield(sp_Fiber *f, sp_RbVal val) {
   sp_rw = SP_RW_UNWIND;
   return sp_box_nil();
 }
+/* a stackless resume in progress (sp_sl_top's list): what a landing that jumps over it puts back */
+typedef struct { sp_sl_rec h; sp_Fiber *f, *prev_sf, *prev_owner; } sp_sl_resume;
+static void sp_sfiber_land(int landing) {
+  /* an exception (or an unwind) out of these bodies lands below them: their fibers are dead, the resumer has it */
+  while (sp_sl_top && sp_sl_top->depth > landing) {
+    sp_sl_resume *r = (sp_sl_resume *)sp_sl_top;
+    sp_Fiber *f = r->f;
+    sp_sfiber_cur = r->prev_sf; sp_sfiber_owner = r->prev_owner;
+    f->resumer = NULL; f->state = 3; f->sl_len = 0;
+    free(f->sl_frames); f->sl_frames = NULL; f->sl_cap = 0;
+    sp_rw = SP_RW_NORMAL;
+    sp_sl_top = r->h.prev;
+  }
+}
 static sp_RbVal sp_sfiber_resume(sp_Fiber *f, sp_RbVal val) {
   SP_GC_ROOT_RBVAL(val); SP_GC_ROOT(f);
   if (f->state == 3) sp_raise_cls("FiberError", "attempt to resume a terminated fiber");
@@ -1877,24 +1899,14 @@ static sp_RbVal sp_sfiber_resume(sp_Fiber *f, sp_RbVal val) {
   int fresh = f->state == 0;
   f->resumer = sp_fiber_running(); f->state = 1;
   sp_sfiber_cur = f; sp_sfiber_owner = sp_fiber_current;
-  int nroots = sp_gc_nroots;
-  jmp_buf base;
-  if (setjmp(base) == 0) {
-    sp_exc_arm(base);
-    if (!fresh) sp_rw = SP_RW_REWIND;
-    f->body(f);
-    sp_exc_disarm();
-  }
-  else {
-    /* an exception out of the body: the fiber is dead, the resumer sees it */
-    const char *cls = sp_exc_cur_cls(), *msg = sp_exc_cur_msg(); void *obj = sp_exc_cur_obj();
-    sp_exc_disarm();
-    sp_gc_nroots = nroots;
-    sp_rw = SP_RW_NORMAL;
-    sp_sfiber_cur = prev_sf; sp_sfiber_owner = prev_owner; f->resumer = NULL; f->state = 3; f->sl_len = 0;
-    free(f->sl_frames); f->sl_frames = NULL; f->sl_cap = 0;
-    sp_fiber_reraise(cls, msg, obj);
-  }
+  /* no setjmp: an exception out of the body goes on to the resumer's handler, whose landing ends the fiber
+     (sp_sfiber_land, by the record's depth) */
+  sp_sl_resume rec;
+  rec.h.prev = sp_sl_top; rec.h.depth = sp_exc_top; rec.f = f; rec.prev_sf = prev_sf; rec.prev_owner = prev_owner;
+  sp_sl_top = &rec.h;
+  if (!fresh) sp_rw = SP_RW_REWIND;
+  f->body(f);
+  sp_sl_top = rec.h.prev;
   sp_sfiber_cur = prev_sf; sp_sfiber_owner = prev_owner; f->resumer = NULL;
   if (sp_rw == SP_RW_UNWIND) {
     /* parked: its records are in its buffer already (trimmed to them at the first park: its later parks are

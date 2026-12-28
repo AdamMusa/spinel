@@ -1936,6 +1936,9 @@ SP_TLS int sp_exc_rootmark[SP_EXC_STACK_MAX];
 SP_TLS sp_cext_arena_mark sp_exc_cextmark[SP_EXC_STACK_MAX];
 #endif
 SP_TLS volatile int sp_exc_top = 0;
+SP_TLS sp_sl_rec *sp_sl_top;
+static void sp_sl_land_none(int landing) { (void)landing; sp_sl_top = NULL; }
+void (*sp_sl_land_hook)(int landing) = sp_sl_land_none;
 SP_TLS int sp_exc_mm_why;
 SP_TLS const char *sp_exc_cls[SP_EXC_STACK_MAX];
 SP_TLS volatile const char *sp_last_exc_cls = sp_str_empty;
@@ -2062,6 +2065,7 @@ void sp_exc_ctx_save(void *p) {            /* current globals -> ctx */
   x->rrf = (sp_poly_recur_frame *)sp_exc_grow(x->rrf, &x->rrcap, rrn, sizeof(*x->rrf));
   for (int i = 0; i < rrn; i++) x->rrf[i] = sp_poly_recur_stack[i];
   x->rrn = rrn;
+  x->sl_top = sp_sl_top;
   for (int i = 0; i < rrn; i++)
     if (x->rrf[i].kind == SP_POLY_RECUR_HASH_ITER) { hash_context_add(x); break; }
 }
@@ -2112,6 +2116,7 @@ void sp_exc_ctx_load(void *p) {            /* ctx -> current globals */
   if (x->rrn > sp_poly_recur_cap) sp_poly_recur_grow(x->rrn);
   for (int i = 0; i < x->rrn; i++) sp_poly_recur_stack[i] = x->rrf[i];
   sp_poly_recur_top = x->rrn;
+  sp_sl_top = x->sl_top;
   sp_poly_recur_ixtop = 0;   /* the index described the other context's frames */
 }
 
