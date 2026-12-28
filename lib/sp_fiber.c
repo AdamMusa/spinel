@@ -1180,7 +1180,8 @@ static void sp_Fiber_fin(void *p) {
 #endif
 }
 static void sp_rw_mark_span(const unsigned char *base, size_t len);
-static void sp_Fiber_scan(void*p){sp_Fiber*f=(sp_Fiber*)p;if(f->user_data)sp_gc_mark(f->user_data);if(f->stackless){if(f->resumer)sp_gc_mark(f->resumer);if(f->sl_frames&&f->sl_len)sp_rw_mark_span((const unsigned char*)f->sl_frames,f->sl_len);return;}if(f->storage)sp_gc_mark(f->storage);if(f->attrs)sp_gc_mark(f->attrs);if(f->tls)sp_gc_mark(f->tls);if(f->consumer)sp_gc_mark(f->consumer);if(f->return_to)sp_gc_mark(f->return_to);if(f->re_owner)sp_gc_mark(f->re_owner);sp_re_slot_mark(f->re_slot);
+#define SP_FIBER_CAP_AT (((SP_FIBER_SLIM) + 15u) & ~(size_t)15u)
+static void sp_Fiber_scan(void*p){sp_Fiber*f=(sp_Fiber*)p;if(f->sl_capin){void(*in)(void*);memcpy(&in,(char*)f+SP_FIBER_CAP_AT,sizeof in);in(f->user_data);}else if(f->user_data)sp_gc_mark(f->user_data);if(f->stackless){if(f->resumer)sp_gc_mark(f->resumer);if(f->sl_frames&&f->sl_len)sp_rw_mark_span((const unsigned char*)f->sl_frames,f->sl_len);return;}if(f->storage)sp_gc_mark(f->storage);if(f->attrs)sp_gc_mark(f->attrs);if(f->tls)sp_gc_mark(f->tls);if(f->consumer)sp_gc_mark(f->consumer);if(f->return_to)sp_gc_mark(f->return_to);if(f->re_owner)sp_gc_mark(f->re_owner);sp_re_slot_mark(f->re_slot);
   /* a reachable suspended fiber keeps what its stack holds (its published
      roots); the running one's roots are live, a dead one's are gone */
   if(f!=sp_fiber_collecting&&f!=sp_fiber_current&&f->state!=3)sp_fiber_mark_roots(f);}
@@ -1831,6 +1832,23 @@ sp_Fiber *sp_Fiber_new_stackless(void (*body)(sp_Fiber *)) {
   f->yielded_value = sp_box_nil(); f->resumed_value = sp_box_nil();
   f->pass_argc = -1;
   f->owner = sp_thread_owner_id();
+  sp_fiber_install_gc_hook();
+  return f;
+}
+sp_Fiber *sp_Fiber_new_stackless_cap(void (*body)(sp_Fiber *), size_t cap_size, void (*scan_in)(void *)) {
+  /* the slim record, the captures' scan, the captures: one object */
+  size_t at = SP_FIBER_CAP_AT, total = at + 16 + cap_size;
+  sp_Fiber *f = (sp_Fiber *)sp_gc_alloc(total, sp_Fiber_sl_fin, sp_Fiber_scan);
+  memset(f, 0, total);
+  f->uid = SP_ATOMIC_ADD_FETCH(&sp_fiber_uid_next, 1, __ATOMIC_RELAXED);
+  f->stackless = 1;
+  f->state = 0; f->body = body;
+  f->yielded_value = sp_box_nil(); f->resumed_value = sp_box_nil();
+  f->pass_argc = -1;
+  f->owner = sp_thread_owner_id();
+  memcpy((char *)f + at, &scan_in, sizeof scan_in);
+  f->user_data = (char *)f + at + 16;
+  f->sl_capin = 1;
   sp_fiber_install_gc_hook();
   return f;
 }

@@ -12920,8 +12920,9 @@ static void fiber_emit_cap_typedef_and_scan(const FiberCtx *F) {
     }
   }
   buf_printf(pp, " } _fib_cap_%s;\n", F->fid);
-  buf_printf(pp, "static void _fib_cap_scan_%s(void *p) {\n"
-                 "  sp_gc_mark(p);\n"
+  /* _in: the fields only (a stackless fiber holds its captures inside its own allocation); the object's scan marks
+     itself, then them */
+  buf_printf(pp, "static void _fib_cap_scan_in_%s(void *p) {\n"
                  "  _fib_cap_%s *_c = (_fib_cap_%s *)p;\n", F->fid, F->fid, F->fid);
   if (F->cap_self && F->self_boxed)
     buf_puts(pp, "  sp_mark_rbval(_c->self_val);\n");
@@ -12940,7 +12941,8 @@ static void fiber_emit_cap_typedef_and_scan(const FiberCtx *F) {
       else buf_printf(pp, "  if (_c->c_%s) sp_gc_mark((void *)_c->c_%s);\n", F->caps.v[i], F->caps.v[i]);
     }
   }
-  buf_puts(pp, "}\n");
+  buf_puts(pp, "  (void)_c;\n}\n");
+  buf_printf(pp, "static void _fib_cap_scan_%s(void *p) { sp_gc_mark(p); _fib_cap_scan_in_%s(p); }\n", F->fid, F->fid);
 }
 
 /* Emit the fiber body prologue: capture unpacking, default-eval locals,
@@ -13139,18 +13141,21 @@ static void fiber_emit_creation(const FiberCtx *F, int size_node, Buf *b) {
 
   if (has_cap) {
     tc = ++g_tmp;
+    int sl = !F->as_gen && g_stackless_fibers && park_fiber_stackless(F->c, F->id);
     if (!F->as_gen) {
       tf = ++g_tmp;
       emit_indent(g_pre, g_indent);
-      buf_printf(g_pre, "sp_Fiber *_t%d = %s(%s);\n", tf, g_stackless_fibers && park_fiber_stackless(F->c, F->id) ? "sp_Fiber_new_stackless" : "sp_Fiber_new", F->fname);
+      if (sl) buf_printf(g_pre, "sp_Fiber *_t%d = sp_Fiber_new_stackless_cap(%s, sizeof(_fib_cap_%s), _fib_cap_scan_in_%s);\n", tf, F->fname, F->fid, F->fid);
+      else buf_printf(g_pre, "sp_Fiber *_t%d = sp_Fiber_new(%s);\n", tf, F->fname);
       emit_indent(g_pre, g_indent);
       buf_printf(g_pre, "SP_GC_ROOT(_t%d);\n", tf);
     }
     emit_indent(g_pre, g_indent);
-    buf_printf(g_pre, "_fib_cap_%s *_t%d = (_fib_cap_%s *)sp_gc_alloc(sizeof(_fib_cap_%s), NULL, _fib_cap_scan_%s);\n",
-               F->fid, tc, F->fid, F->fid, F->fid);
-    emit_indent(g_pre, g_indent);
-    buf_printf(g_pre, "SP_GC_ROOT(_t%d);\n", tc);
+    if (sl) buf_printf(g_pre, "_fib_cap_%s *_t%d = (_fib_cap_%s *)_t%d->user_data;\n", F->fid, tc, F->fid, tf);
+    else buf_printf(g_pre, "_fib_cap_%s *_t%d = (_fib_cap_%s *)sp_gc_alloc(sizeof(_fib_cap_%s), NULL, _fib_cap_scan_%s);\n",
+                    F->fid, tc, F->fid, F->fid, F->fid);
+    /* (captures inside the fiber's allocation are no object of their own: the fiber's root holds them) */
+    if (!sl) { emit_indent(g_pre, g_indent); buf_printf(g_pre, "SP_GC_ROOT(_t%d);\n", tc); }
     if (F->cap_cls) {
       emit_indent(g_pre, g_indent);
       buf_printf(g_pre, "_t%d->self_cls = %s;\n", tc, encl->yields && F->sv_self ? F->sv_self : cmethod_cls_token(c, encl));
@@ -13184,7 +13189,8 @@ static void fiber_emit_creation(const FiberCtx *F, int size_node, Buf *b) {
   }
   else if (has_cap) {
     emit_indent(g_pre, g_indent);
-    buf_printf(g_pre, "sp_gc_wb((void *)_t%d); _t%d->user_data = _t%d;\n", tf, tf, tc);
+    if (g_stackless_fibers && park_fiber_stackless(F->c, F->id)) buf_printf(g_pre, "sp_gc_wb((void *)_t%d);\n", tf);
+    else buf_printf(g_pre, "sp_gc_wb((void *)_t%d); _t%d->user_data = _t%d;\n", tf, tf, tc);
     buf_printf(b, "_t%d", tf);
   }
   else {

@@ -62,7 +62,7 @@ typedef struct sp_Fiber{
   /* ---- what every fiber has: a stackless one (--stackless-fibers) is only this part, allocated to SP_FIBER_SLIM ----
      stackless: no stack of its own; its body runs on its resumer's stack, and a park leaves the frames of the
      functions between the body and Fiber.yield in sl_frames (sl_len bytes of records) */
-  unsigned char stackless;unsigned char pass_kw;/* the last of the passed values is the call's keywords (`resume(1, k: 2)`), which a block taking keywords binds by name */
+  unsigned char stackless;unsigned char sl_capin;/* a stackless fiber's captures are in its own allocation (sp_Fiber_new_stackless_cap) */unsigned char pass_kw;/* the last of the passed values is the call's keywords (`resume(1, k: 2)`), which a block taking keywords binds by name */
   int state;int pass_argc;unsigned owner;/* id + 1 of the thread that made it (#6110); 0: no owner */unsigned sl_len;unsigned sl_cap;/* sl_frames: a buffer of its own (malloc), kept across parks */
   sp_RbVal yielded_value;sp_RbVal resumed_value;void(*body)(struct sp_Fiber*);void*user_data;void*sl_frames;
   struct sp_Fiber*resumer;/* the fiber suspended inside #resume of this one, until it returns: the chain from the running fiber back to the root is what the collector roots; every other suspended fiber lives by reference (#4525) */
@@ -138,6 +138,8 @@ typedef struct sp_rw_desc { unsigned size; unsigned n; const unsigned *off; cons
 void *sp_rw_push(const sp_rw_desc *d);
 void *sp_rw_pop(const sp_rw_desc *d);
 sp_Fiber *sp_Fiber_new_stackless(void (*body)(sp_Fiber *));
+/* ...with its body's captures in its own allocation (user_data), traced by scan_in */
+sp_Fiber *sp_Fiber_new_stackless_cap(void (*body)(sp_Fiber *), size_t cap_size, void (*scan_in)(void *));
 /* The stackless fiber running now, and the fiber whose stack it runs on. sp_fiber_current stays that fiber (a whole
    sp_Fiber, which the runtime's switches and per-fiber state read); Fiber.current and Fiber.yield go by these. */
 extern SP_TLS sp_Fiber *sp_sfiber_cur, *sp_sfiber_owner;
