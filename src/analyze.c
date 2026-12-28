@@ -30354,8 +30354,9 @@ static void oa_classify_const_writes(Compiler *c, OaCtx *ctx) {
       if (S < 0) continue;
       if (ty_k == NK_ConstantTargetNode && oa_masgn_call_of(nt, ctx->par, id) >= 0) continue;   /* (step 5f) */
       int v = nt_ref(nt, id, "value");
+      /* (a plain `C = []` is a seed, as a local's or a global's: its elements are what it is given) */
       if (!((ty_k == NK_ConstantWriteNode || ty_k == NK_ConstantPathWriteNode) && oa_is_value_ok(c, ctx, id)) ||
-          is_empty_array_literal(nt, v, c->node_cap)) {
+          (ty_k != NK_ConstantWriteNode && is_empty_array_literal(nt, v, c->node_cap))) {
         sl[S].alive = 0;
         continue;
       }
