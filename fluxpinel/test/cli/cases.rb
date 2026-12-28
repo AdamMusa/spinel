@@ -117,9 +117,10 @@ CLI_CASES = [
   { args: ["-e", "begin; exec('true', 3 => [:child, :out]); rescue ArgumentError => e; puts e.message; end"] },
   # spawn and system take a descriptor past 2 too (fx_spawn_fork), as exec does
   { args: ["-e", "system('sh', '-c', 'echo three >&3', 3 => $stdout); p $?.exitstatus"] },
-  # an irb with no prism: --irb tells of the libraries and `make libs`
+  # an irb with no prism: --irb tells in one line of the libraries and
+  # `make libs` (and where irb came from, when $LOAD_PATH still has it)
   { args: ["--disable=gems", "-Iold_irb", "--irb"], out: /\A\z/, status: 1,
-    stderr: /\Afluxpinel: IRB does not load \(cannot load such file -- prism\)\.\n.*irb \(1\.18 or later\).*`make libs`/m },
+    stderr: /\Afluxpinel: IRB does not load(?: \(irb from [^)\n]*\))?: cannot load such file -- prism -- .*irb \(1\.18 or later\).*`make libs`[^\n]*\n\z/ },
   # the irb of the build is the one of IRB_LIBS, and no directory of
   # $LOAD_PATH is one of CRuby
   { args: ["-e", "require 'irb'; puts IRB::VERSION"], env: { "RUBYLIB" => nil }, out: /\A#{Regexp.escape(IRB_VERSION)}\n\z/ },
