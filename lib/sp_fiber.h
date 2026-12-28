@@ -63,7 +63,7 @@ typedef struct sp_Fiber{
      stackless: no stack of its own; its body runs on its resumer's stack, and a park leaves the frames of the
      functions between the body and Fiber.yield in sl_frames (sl_len bytes of records) */
   unsigned char stackless;unsigned char pass_kw;/* the last of the passed values is the call's keywords (`resume(1, k: 2)`), which a block taking keywords binds by name */
-  int state;int pass_argc;unsigned owner;/* id + 1 of the thread that made it (#6110); 0: no owner */unsigned sl_len;
+  int state;int pass_argc;unsigned owner;/* id + 1 of the thread that made it (#6110); 0: no owner */unsigned sl_len;unsigned sl_cap;/* sl_frames: a buffer of its own (malloc), kept across parks */
   sp_RbVal yielded_value;sp_RbVal resumed_value;void(*body)(struct sp_Fiber*);void*user_data;void*sl_frames;
   struct sp_Fiber*resumer;/* the fiber suspended inside #resume of this one, until it returns: the chain from the running fiber back to the root is what the collector roots; every other suspended fiber lives by reference (#4525) */
   unsigned long long uid;           /* never reused, as an address may be once the Fiber is collected: a Mutex's owner Fiber is this (0: none made) */

@@ -739,6 +739,16 @@ static void pk_build(PK *p) {
     if (k == NK_YieldNode) {
       int s = c->nscope[n], from = pk_owner(p, n);
       if (from < 0 || s < 0 || s >= p->ns) continue;
+      /* a yield in a lifted body (a Fiber.new body, a proc) of a method spliced into its callers: it runs the block
+         each caller gives, which codegen lifts and calls through a cell */
+      if (from >= p->ns && pk_scope_is_fn(c, s) == 0) {
+        for (int b = 0; b < p->nb; b++) {
+          if (p->blk_kind[b] != PK_PROC || p->blk_call[b] < 0 || nt_kind(nt, p->blk_call[b]) != NK_CallNode) continue;
+          int nt2 = pk_targets(p, p->blk_call[b]);
+          for (int i = 0; i < nt2; i++) if (p->tbuf[i] == s) { pk_edge(p, from, p->ns + b, n); break; }
+        }
+        continue;
+      }
       if (c->scopes[s].is_lowered_yield || c->scopes[s].is_proc_form) {
         const char *bp = c->scopes[s].blk_param;
         int v = bp && bp[0] ? pk_var(p, 'L', s, bp) : -1;
@@ -1554,8 +1564,8 @@ void an_park_plan(Compiler *c) {
     for (int n = 0; n < nn && !why; n++) {
       int o = own[n];
       if (o < 0 || o >= p.procs || !cand[o]) continue;
-      if (nt_kind(p.nt, n) != NK_CallNode) continue;
-      int is_site = pk_is_fiber_yield(p.nt, n) || pk_in_list(g_park_seeds, nt_str(p.nt, n, "name"));
+      if (nt_kind(p.nt, n) != NK_CallNode && nt_kind(p.nt, n) != NK_YieldNode) continue;
+      int is_site = nt_kind(p.nt, n) == NK_CallNode && (pk_is_fiber_yield(p.nt, n) || pk_in_list(g_park_seeds, nt_str(p.nt, n, "name")));
       for (int k = off[o]; k < off[o + 1] && !is_site; k++) if (p.es[eid[k]] == n && (mp[adj[k]] & 1)) is_site = 1;
       if (!is_site) continue;
       if (c->nscope[n] != (o < p.ns ? o : c->nscope[p.blk_node[o - p.ns]])) { why = "a site in code spliced from another method"; why_at = n; break; }
