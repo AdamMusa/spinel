@@ -3686,6 +3686,9 @@ int cls_fact_bounded(Compiler *c, int k);
 /* Does the fact rule class k out as the class of recv's value: the set is
    known, k is bounded, and k is not in it? A call on recv then never
    reaches k's method, so the binding and the dispatch may leave it out. */
+/* K's CORE_ slot where an is_a? of the core class K guards the read recv (mark_isa_core_guards), else -1: a class
+   of the program not under K is then no class of it (cls_fact_excludes) */
+int cls_isa_core_slot(const Compiler *c, int recv);
 int cls_fact_excludes(Compiler *c, int recv, int k);
 /* ...or, for a native class (a package's native_struct, whose instances the
    pass follows from their native_new and their bindings' answers), the set

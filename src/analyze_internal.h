@@ -2292,6 +2292,7 @@ void mp_free(MpIx *ix);
 int an_builtin_reopen_answers(Compiler *c, int id, const char *name, int recv, TyKind rt, int bonly);
 void narrow_rescue_arm_reads(Compiler *c);
 void narrow_isa_guards(Compiler *c);
+void mark_isa_core_guards(Compiler *c);   /* the reads an is_a? of a core class guards (isa_core), for cls_fact_excludes */
 void narrow_nil_guard_locals(Compiler *c);
 void narrow_nil_guard_params(Compiler *c);
 int narrow_nonblock_guards(Compiler *c);

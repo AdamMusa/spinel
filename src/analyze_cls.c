@@ -10155,8 +10155,42 @@ int cls_fact_may_ostruct(Compiler *c, int node) {
   return c->cls_pool[p].os;
 }
 
+/* Is the read recv one an is_a? of a core class K guards (isa_core, mark_isa_core_guards), and k a class of the
+   program whose instances are not K's: no module, no reopening of a core class, and none of the classes above it a
+   core class under K (`class Name < String`)? */
+int cls_isa_core_slot(const Compiler *c, int recv) {
+  return recv >= 0 && recv < c->nt->count ? (int)nt_int(c->nt, recv, "isa_core", 0) - 1 : -1;
+}
+static int cls_isa_core_rules_out(Compiler *c, int recv, int k) {
+  int slot = cls_isa_core_slot(c, recv);
+  if (slot < 0 || k < 0 || k >= c->nclasses || comp_class_is_module(c, &c->classes[k])) return 0;
+  int top = k;
+  for (int a = k, g = 0; a >= 0 && a < c->nclasses && g < 256; a = c->classes[a].parent, g++) {
+    const ClassInfo *ak = &c->classes[a];
+    if (ak->is_builtin_const || ak->core_slot >= 0 || (ak->name && is_builtin_reopen_name(ak->name))) {
+      int as = ak->core_slot >= 0 ? ak->core_slot : builtin_core_class_slot(ak->name);
+      if (as < 0 || builtin_core_is_a(as, slot)) return 0;
+    }
+    top = a;
+    if (ak->parent == a) break;
+  }
+  /* (the superclass the topmost one's header names, where the table has no class for it: a core class under K,
+     `class Name < String`, or a name the tables do not know, keeps it) */
+  const ClassInfo *t = &c->classes[top];
+  if (t->parent < 0) {
+    if (t->def_node < 0) return 0;
+    int sn = class_def_super(c->nt, t->def_node);
+    if (sn >= 0) {
+      const char *sname = nt_is_const_ref_kind(nt_kind(c->nt, sn)) ? nt_str(c->nt, sn, "name") : NULL;
+      int ss = sname ? builtin_core_class_slot(sname) : -1;
+      if (ss < 0 || builtin_core_is_a(ss, slot)) return 0;
+    }
+  }
+  return 1;
+}
 /* See compiler.h. */
 int cls_fact_excludes(Compiler *c, int recv, int k) {
+  if (cls_isa_core_rules_out(c, recv, k)) return 1;
   const ClsSet *s = cls_fact_node(c, recv);
   if (!s || !cls_fact_bounded(c, k)) return 0;
   /* A receiver no value reaches (a call in code nothing runs) excludes no

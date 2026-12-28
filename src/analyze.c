@@ -70549,6 +70549,7 @@ void analyze_program(Compiler *c) {
   /* the classes a value can hold, decided once from the program's shape
      (#8530): the fixpoint's binding of a boxed receiver's call reads it */
   AN_STEP_V("spell_out_op_writes_for_missing", spell_out_op_writes_for_missing(c));
+  AN_STEP_V("mark_isa_core_guards", mark_isa_core_guards(c));   /* (before the class facts read the guards) */
   AN_PHASE("cls_facts", an_cls_facts(c));
   an_pin_value_enum_yielders(c);
   mark_stopped_loops(c);   /* (before a pass folds a test of a loop's value) */

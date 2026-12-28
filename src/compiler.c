@@ -6779,8 +6779,9 @@ const PolyCand *comp_poly_candidates_at(Compiler *c, int id, const char *name, i
   int npc = 0;
   const PolyCand *p = comp_poly_candidates(c, name, &npc);
   int recv = id >= 0 ? nt_ref(c->nt, id, "receiver") : -1;
-  int fi = cls_fact_idx(c, recv);
-  if (fi <= 0) { *n = npc; return p; }
+  int fi = cls_fact_idx(c, recv), gs = cls_isa_core_slot(c, recv);
+  if (fi <= 0 && gs < 0) { *n = npc; return p; }
+  if (gs >= 0) fi = (fi > 0 ? fi : 0) * 128 + gs + 1 + (1 << 30);   /* (the memo's key: the fact and the guard) */
   struct pc_entry *e = NULL;
   int memo = sm_frozen && !mv_n;
   if (memo) {

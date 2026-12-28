@@ -6695,7 +6695,7 @@ static int poly_recv_builtin_has(Compiler *c, int recv, const char *nm) {
    cls_fact_excludes), so that no arm of the dispatch runs a method of the
    program's? */
 static int poly_facts_rule_out_all(Compiler *c, int recv, const PolyCand *pcs, int npc) {
-  if (recv < 0 || cls_fact_idx(c, recv) <= 0) return 0;
+  if (recv < 0 || (cls_fact_idx(c, recv) <= 0 && cls_isa_core_slot(c, recv) < 0)) return 0;
   for (int i = 0; i < npc; i++)
     if (!cls_fact_excludes(c, recv, pcs[i].cls)) return 0;
   return 1;

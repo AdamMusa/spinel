@@ -416,6 +416,79 @@ static void isa_mark_guards(Compiler *c, int root, Scope *s) {
   { int _ch; for (NtChildIter _ci = nt_children(nt, root); nt_child_next(nt, &_ci, &_ch); ) isa_mark_guards(c, _ch, s); }
 }
 
+/* ---- `x.is_a?(K)` of a core class K, for the class facts -----------------
+   In the then-arm of `if x.is_a?(K)`, and after `<exit> unless x.is_a?(K)`,
+   x holds an instance of the core class K: a class of the program that is
+   not under K cannot be x's class there. Each read of x there is marked with
+   K's slot (isa_core: slot + 1), and the class facts leave those classes out
+   at it (cls_fact_excludes): a call on a boxed x takes none of their methods
+   as candidates, nor their answers, which made `x.to_i` untyped beside a
+   class whose to_i answers something else. Marked before the class facts, on
+   any local: the types are not known yet. */
+static int isa_core_slot(Compiler *c, int pred, Scope *s, const char **pn) {
+  const NodeTable *nt = c->nt;
+  if (pred < 0 || nt_kind(nt, pred) != NK_CallNode || nt_ref(nt, pred, "block") >= 0) return -1;
+  const char *cn = nt_str(nt, pred, "name");
+  if (!cn || (!sp_streq(cn, "is_a?") && !sp_streq(cn, "kind_of?") && !sp_streq(cn, "instance_of?"))) return -1;
+  int recv = nt_ref(nt, pred, "receiver");
+  if (recv < 0 || nt_kind(nt, recv) != NK_LocalVariableReadNode || comp_scope_of(c, recv) != s) return -1;
+  *pn = nt_str(nt, recv, "name");
+  int an = 0; const int *av = nt_call_args(nt, pred, &an);
+  if (!*pn || an != 1 || !nt_is_const_ref_kind(nt_kind(nt, av[0]))) return -1;
+  int ci = const_node_class_index(c, av[0]);
+  const char *kn = NULL;
+  if (ci >= 0) kn = !comp_class_in_namespace(c, ci) && is_builtin_class_name(c->classes[ci].name) ? c->classes[ci].name : NULL;
+  else kn = const_node_builtin_name(c, av[0]);
+  return kn && is_builtin_class_name(kn) ? builtin_core_class_slot(kn) : -1;
+}
+static void isa_core_mark_reads(Compiler *c, int root, Scope *s, const char *pn, int slot) {
+  if (root < 0) return;
+  NodeTable *nt = (NodeTable *)c->nt;
+  NodeKind k = nt_kind(nt, root);
+  if (nt_is_class_mod_def_kind(k)) return;   /* (a nested def has its own locals) */
+  if (k == NK_LocalVariableReadNode) {
+    const char *nm = nt_str(nt, root, "name");
+    if (nm && sp_streq(nm, pn) && comp_scope_of(c, root) == s) nt_node_set_int(nt, root, "isa_core", slot + 1);
+    return;
+  }
+  { int _ch; for (NtChildIter _ci = nt_children(nt, root); nt_child_next(nt, &_ci, &_ch); ) isa_core_mark_reads(c, _ch, s, pn, slot); }
+}
+static void isa_core_mark_guards(Compiler *c, int root, Scope *s) {
+  if (root < 0) return;
+  const NodeTable *nt = c->nt;
+  NodeKind k = nt_kind(nt, root);
+  if (k == NK_IfNode) {
+    const char *pn = NULL;
+    int slot = isa_core_slot(c, nt_ref(nt, root, "predicate"), s, &pn);
+    int branch = slot >= 0 ? nt_ref(nt, root, "statements") : -1;   /* the then-arm: x IS a K */
+    if (branch >= 0 && !nng_has_write(c, branch, pn) && !isa_captured_write(c, s->body, s, pn))
+      isa_core_mark_reads(c, branch, s, pn, slot);
+  }
+  if (k == NK_StatementsNode) {   /* `<exit> unless x.is_a?(K)`: the statements after it */
+    int n = 0; const int *bb = nt_arr(nt, root, "body", &n);
+    for (int i = 0; i < n; i++) {
+      if (nt_kind(nt, bb[i]) != NK_UnlessNode || nt_ref(nt, bb[i], "else_clause") >= 0) continue;
+      const char *pn = NULL;
+      int slot = isa_core_slot(c, nt_ref(nt, bb[i], "predicate"), s, &pn);
+      if (slot < 0 || !isa_node_diverges(c, nt_ref(nt, bb[i], "statements")) || isa_captured_write(c, s->body, s, pn)) continue;
+      for (int j = i + 1; j < n; j++) {
+        if (nng_has_write(c, bb[j], pn)) break;
+        isa_core_mark_reads(c, bb[j], s, pn, slot);
+      }
+    }
+  }
+  { int _ch; for (NtChildIter _ci = nt_children(nt, root); nt_child_next(nt, &_ci, &_ch); ) isa_core_mark_guards(c, _ch, s); }
+}
+void mark_isa_core_guards(Compiler *c) {
+  /* (not where an is_a? of the program's may answer true for another class) */
+  if (an_user_defines_or_reads(c, "is_a?") || an_user_defines_or_reads(c, "kind_of?") || an_user_defines_or_reads(c, "instance_of?")) return;
+  for (int mi = 0; mi < c->nscopes; mi++) {
+    Scope *s = &c->scopes[mi];
+    if (s->body < 0 || s->cs_synth) continue;
+    isa_core_mark_guards(c, s->body, s);
+  }
+}
+
 void narrow_isa_guards(Compiler *c) {
   for (int mi = 0; mi < c->nscopes; mi++) {
     Scope *s = &c->scopes[mi];
