@@ -71,6 +71,19 @@ void sp_Proc_scan(void *p);
 typedef struct { void *fn; void *cap; void (*cap_scan)(void *); } sp_ProcFC;
 static inline sp_ProcFC sp_proc_fc(const sp_Proc *p) { sp_ProcFC f = { NULL, NULL, NULL }; if (p) { f.fn = p->fn; f.cap = p->cap; f.cap_scan = p->cap_scan; } return f; }
 static inline void sp_proc_fc_scan(const sp_ProcFC *f) { if (f->cap && f->cap_scan) f->cap_scan(f->cap); }
+/* A block's Proc on the caller's stack, for a call of a method whose fiber bodies keep only its three words
+   (Scope.yblk_fiber_only): no allocation. The byte ahead of it is SP_STR_MARKER_STATIC, which the collector passes by
+   (sp_gc_mark), as it passes a static literal; its captures are the caller's, rooted in the caller's frame. */
+typedef struct { unsigned char mk[8]; sp_Proc p; } sp_ProcStack;
+static inline sp_Proc *sp_proc_on_stack(sp_ProcStack *s, void *fn, void *cap, void (*cap_scan)(void *), sp_int arity,
+                                        sp_bool lambda_p, sp_int param_count, const sp_sym *param_kinds,
+                                        const sp_sym *param_names) {
+  memset(s, 0, sizeof *s);
+  s->mk[7] = SP_STR_MARKER_STATIC;
+  s->p.fn = fn; s->p.cap = cap; s->p.cap_scan = cap_scan; s->p.arity = arity; s->p.lambda_p = lambda_p;
+  s->p.param_count = param_count; s->p.param_kinds = param_kinds; s->p.param_names = param_names;
+  return &s->p;
+}
 sp_Proc *sp_proc_new_meta(void *fn, void *cap, void (*cap_scan)(void *), sp_int arity, sp_bool lambda_p, sp_int param_count, const sp_sym *param_kinds, const sp_sym *param_names);
 sp_Proc *sp_proc_dup(sp_Proc *p, int keep_frozen);
 /* stamps a Proc built from a block or lambda literal with that literal's #source_location */

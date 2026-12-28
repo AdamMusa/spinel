@@ -15022,6 +15022,43 @@ static void emit_proc_self_store(Compiler *c, const ProcReceiver *receiver, cons
   }
 }
 
+/* --stackless-fibers: is literal block `create` the block of a call whose method only hands it to fiber bodies of its
+   own as three words (Scope.yblk_fiber_only), a method the transform keeps no record of (one could hold the pointer
+   across a park)? Its Proc is then made on the caller's stack (sp_proc_on_stack). */
+static int proc_lit_on_stack(Compiler *c, int create) {
+  if (!g_stackless_fibers || !g_pre) return 0;
+  const NodeTable *nt = c->nt;
+  int call = -1;
+  if (nt_kind(nt, create) == NK_CallNode) call = create;   /* (the call whose literal block it is) */
+  else if (nt_kind(nt, create) == NK_BlockNode) {
+    const int *par = nt_parents((NodeTable *)nt);
+    call = par[create];
+    if (call >= 0 && nt_ref(nt, call, "block") != create) call = -1;
+  }
+  if (call < 0 || nt_kind(nt, call) != NK_CallNode) return 0;
+  int lb = nt_ref(nt, call, "block");
+  if (lb < 0 || nt_kind(nt, lb) != NK_BlockNode) return 0;
+  const char *nm = nt_str(nt, call, "name");
+  if (!nm) return 0;
+  int recv = nt_ref(nt, call, "receiver"), cls;
+  if (recv < 0 || nt_kind(nt, recv) == NK_SelfNode) cls = comp_scope_of(c, call)->class_id;
+  else {
+    TyKind rt = infer_type(c, recv);
+    if (!ty_is_object(rt) && !(nt_kind(nt, recv) == NK_ConstantReadNode || nt_kind(nt, recv) == NK_ConstantPathNode)) return 0;
+    cls = ty_is_object(rt) ? ty_object_class(rt) : -1;
+  }
+  int mi = -1;
+  if (recv >= 0 && (nt_kind(nt, recv) == NK_ConstantReadNode || nt_kind(nt, recv) == NK_ConstantPathNode)) {
+    int tg[4]; int k = cplan_emitted_targets(c, call, tg, 4);
+    if (k == 1) mi = tg[0];
+  } else {
+    mi = call_target(c, call, cls, nm, 0, NULL);
+    if (mi < 0 && (recv < 0 || nt_kind(nt, recv) == NK_SelfNode)) mi = call_target(c, call, -1, nm, CT_TOP, NULL);
+  }
+  if (mi < 0 || mi >= c->nscopes) return 0;
+  const Scope *m = &c->scopes[mi];
+  return m->yblk_fiber_only && !park_scope_transformed(c, mi);
+}
 static void emit_proc_literal_here(Compiler *c, int create, Buf *b) {
   const NodeTable *nt = c->nt;
   NodeKind ck = nt_kind(nt, create);
@@ -15430,7 +15467,15 @@ static void emit_proc_literal_here(Compiler *c, int create, Buf *b) {
      shape source, read where the proc is built (sp_proc_shape_from) */
   int fsh = tblk >= 0 ? nt_ref(nt, tblk, "fwd_shape") : -1;
   if (fsh >= 0) buf_puts(b, "sp_proc_shape_from(");
+  int on_stack = !(receiver.ie_mark >= 0 || receiver.rself || own_free) && bself < 0 && !tramp && fsh < 0 &&
+                 !(g_cgp.records_re_home && re_lex) && proc_lit_on_stack(c, create);
+  int tsp = on_stack ? ++g_tmp : 0;
+  if (on_stack) { emit_indent(g_pre, g_indent); buf_printf(g_pre, "sp_ProcStack _sps%d;\n", tsp); }
   if (!has_env && (!re_lex || !g_pre || g_bridge_dflt)) {
+    if (on_stack)
+      buf_printf(b, "sp_proc_on_stack(&_sps%d, (void *)_proc_%s, NULL, NULL, %d, %s, %d, %s)",
+                 tsp, tid, meta.arity, is_lambda || proc_is_symbol_block(nt, create) ? "TRUE" : "FALSE", meta.count, meta.args);
+    else
     buf_printf(b, "sp_proc_new_meta((void *)_proc_%s, NULL, NULL, %d, %s, %d, %s)",
                tid, meta.arity, is_lambda || proc_is_symbol_block(nt, create) ? "TRUE" : "FALSE", meta.count, meta.args);
   }
@@ -15493,6 +15538,10 @@ static void emit_proc_literal_here(Compiler *c, int create, Buf *b) {
     /* (a Symbol's Proc and one the compiler wrote for a `&` (no line) are CRuby's C level ones: no frame recorded) */
     int records = g_cgp.records_re_home && re_lex && g_pre && !symbol && line > 0;
     if (records) buf_puts(b, "sp_proc_rehome(");
+    if (on_stack)
+      buf_printf(b, "sp_proc_on_stack(&_sps%d, (void *)_proc_%s, %s, _proc_cap_scan_%s, %d, %s, %d, %s)",
+                 tsp, tid, cv, tid, meta.arity, is_lambda || proc_is_symbol_block(nt, create) ? "TRUE" : "FALSE", meta.count, meta.args);
+    else
     buf_printf(b, "sp_proc_new_meta((void *)_proc_%s, %s, _proc_cap_scan_%s, %d, %s, %d, %s)",
                tid, cv, tid, meta.arity, is_lambda || proc_is_symbol_block(nt, create) ? "TRUE" : "FALSE", meta.count, meta.args);
     if (records) buf_printf(b, ", %s->_rehome)", cv);

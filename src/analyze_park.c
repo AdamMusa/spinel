@@ -2808,6 +2808,9 @@ static int pi_block_target_ok(Compiler *c, NodeTable *nt, ANameHash *names, int 
   const Scope *m = &c->scopes[mi];
   if (m->def_node < 0 || nt_int(nt, m->def_node, "node_bi", 0)) return 0;
   if (!(m->yields || (m->blk_param && m->blk_param[0]))) return 0;
+  /* (a method that only hands its block to fiber bodies of its own does not run it during the call: no park unwinds
+     through it, and its literal is made on the caller's stack, proc_lit_on_stack) */
+  if (m->yblk_fiber_only || ((m->yields || m->blk_param) && yblk_only_in_fibers(c, m))) return 0;
   /* (a yielding method runs a given Proc by its proc-form clone: the pass's second walk takes a call only where the
      clone came -- a splice of a block-driving one takes no Proc) */
   if (g_pi_mode == 1 && m->yields && comp_scope_pf_clone(c, m) < 0) return 0;

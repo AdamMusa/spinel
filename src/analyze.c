@@ -64345,7 +64345,7 @@ static int yblk_only_in_fibers_walk(const NodeTable *nt, int n, int in_fiber, in
     if (!yblk_only_in_fibers_walk(nt, ch, in_fiber, depth + 1)) return 0;
   return 1;
 }
-static int yblk_only_in_fibers(Compiler *c, const Scope *m) {
+int yblk_only_in_fibers(Compiler *c, const Scope *m) {
   if (!g_stackless_fibers || m->def_node < 0) return 0;
   const NodeTable *nt = c->nt;
   int body = nt_ref(nt, m->def_node, "body");

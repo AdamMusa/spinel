@@ -160,6 +160,7 @@ extern int g_stackless_fibers;
 void an_park_plan(Compiler *c);
 int desugar_park_hoist(Compiler *c);
 int desugar_park_iters(Compiler *c);
+int yblk_only_in_fibers(Compiler *c, const Scope *m);
 int park_fiber_stackless(Compiler *c, int call);
 int park_scope_transformed(Compiler *c, int si);
 int park_block_transformed(Compiler *c, int node);
