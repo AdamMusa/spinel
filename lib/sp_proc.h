@@ -65,6 +65,12 @@ static inline sp_Proc *sp_proc_shape_root(sp_Proc *p) { while (p && p->shape_of)
 sp_Proc *sp_proc_shape_from(sp_Proc *p, sp_RbVal v);
 
 void sp_Proc_scan(void *p);
+/* What a yield needs of a block (sp_proc_call runs fn on cap): a fiber body that only yields its method's block
+   keeps these three words of it, not the Proc (--stackless-fibers, Scope.yblk_fiber_only), and makes a Proc of
+   them on its own stack to yield to; the call site's Proc is then garbage once the method returns. */
+typedef struct { void *fn; void *cap; void (*cap_scan)(void *); } sp_ProcFC;
+static inline sp_ProcFC sp_proc_fc(const sp_Proc *p) { sp_ProcFC f = { NULL, NULL, NULL }; if (p) { f.fn = p->fn; f.cap = p->cap; f.cap_scan = p->cap_scan; } return f; }
+static inline void sp_proc_fc_scan(const sp_ProcFC *f) { if (f->cap && f->cap_scan) f->cap_scan(f->cap); }
 sp_Proc *sp_proc_new_meta(void *fn, void *cap, void (*cap_scan)(void *), sp_int arity, sp_bool lambda_p, sp_int param_count, const sp_sym *param_kinds, const sp_sym *param_names);
 sp_Proc *sp_proc_dup(sp_Proc *p, int keep_frozen);
 /* stamps a Proc built from a block or lambda literal with that literal's #source_location */

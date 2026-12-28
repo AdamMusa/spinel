@@ -64502,6 +64502,7 @@ static int an_lower_yielders(Compiler *c) {
       yblk->is_param = 1;
       /* (one only fibers of its own yield to: their captures hold the Proc itself) */
       if (!yblk_only_in_fibers(c, m)) { yblk->is_cell = 1; comp_touch_scope(yblk->owner); }
+      else m->yblk_fiber_only = 1;
     }
     lowered_recursive_yield = 1;
     again_ret = 1;
@@ -64589,7 +64590,7 @@ static void an_phase_procs(Compiler *c) {
     scope_set_ret(m, is_struct ? ty_object(m->class_id) : TY_POLY);
     m->blk_param = sp_xstrdup("__yblk__");
     LocalVar *yblk = scope_local_intern(m, "__yblk__");
-    if (yblk) { lv_set_type(yblk, TY_PROC); yblk->is_param = 1; if (!yblk_only_in_fibers(c, m)) { yblk->is_cell = 1; comp_touch_scope(yblk->owner); } }
+    if (yblk) { lv_set_type(yblk, TY_PROC); yblk->is_param = 1; if (!yblk_only_in_fibers(c, m)) { yblk->is_cell = 1; comp_touch_scope(yblk->owner); } else m->yblk_fiber_only = 1; }
   }
 
   /* mark locals captured by escaping procs (they need heap cells) */

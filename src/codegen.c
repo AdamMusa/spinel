@@ -11215,6 +11215,8 @@ static void restore_function_handlers(EnsureCtx *saved) {
    too, takes its own locals back. */
 int g_rw_on;
 int g_rw_void_site = -1;
+void rw_skip_add(const char *nm);
+void rw_skip_clear(void);
 static unsigned char g_rw_wrapped[512], g_rw_labelled[512];
 static int g_rw_site_node[512];
 static int g_rw_disp[64], g_rw_ndisp;   /* the regions whose dispatch this function emitted */
@@ -11234,6 +11236,14 @@ static void rw_var_add(const char *p, size_t n) {
   char *v = sp_xmalloc(n + 1); memcpy(v, p, n); v[n] = 0;
   g_rw_var[g_rw_nvar] = v; g_rw_kind[g_rw_nvar++] = 0;
 }
+/* names a prologue re-derives at every entry (a rewind's too), which no record holds: rw_vars_scan passes them by */
+static char *g_rw_skip[8]; static int g_rw_nskip;
+void rw_skip_add(const char *nm) { if (g_rw_nskip < 8) g_rw_skip[g_rw_nskip++] = sp_xstrdup(nm); }
+void rw_skip_clear(void) { for (int i = 0; i < g_rw_nskip; i++) free(g_rw_skip[i]); g_rw_nskip = 0; }
+static int rw_skipped(const char *p, size_t n) {
+  for (int i = 0; i < g_rw_nskip; i++) if (strlen(g_rw_skip[i]) == n && !strncmp(g_rw_skip[i], p, n)) return 1;
+  return 0;
+}
 /* the function's own variables in text: lv_*, _cell_*, and self where it is one */
 static void rw_vars_scan(const char *t, size_t len, int with_self) {
   for (size_t i = 0; i < len; i++) {
@@ -11243,7 +11253,7 @@ static void rw_vars_scan(const char *t, size_t len, int with_self) {
     size_t n = j - i;
     if ((n > 3 && !strncmp(t + i, "lv_", 3)) || (n > 6 && !strncmp(t + i, "_cell_", 6)) ||
         (with_self && n == 4 && !strncmp(t + i, "self", 4)))
-      rw_var_add(t + i, n);
+      if (!rw_skipped(t + i, n)) rw_var_add(t + i, n);
     if (j > i) i = j - 1;
   }
 }
@@ -11299,6 +11309,8 @@ static void rw_begin(Buf *b, const char *fname, const char *sig, size_t siglen, 
   buf_puts(b, "    if (SP_UNLIKELY(sp_rw == SP_RW_REWIND)) {\n      int _sp_rsite = 0;\n      struct _sp_rec *_sp_r = (struct _sp_rec *)sp_rw_pop(&_sp_desc, &_sp_rsite); (void)_sp_r;\n");
   buf_puts(b, "      switch (_sp_rsite) {/*SP_RW_CASES*/ default: abort(); }\n    }\n");
   g_rw_cases_at = b->len;
+  for (int i = 0; i < g_rw_nskip; i++) free(g_rw_skip[i]);
+  g_rw_nskip = 0;
 }
 /* the last copy of a marker in the function's text replaced (text inserted ahead of it since moves it) */
 static void rw_fill(Buf *b, const char *mark, const char *text) {
@@ -12992,6 +13004,13 @@ static void fiber_collect_captures(FiberCtx *F, NameSet *fib_locals, NameSet *fi
   F->cap_cls = e_abi.takes_self_cls;
 }
 
+/* a capture that is its method's block, yielded only by the method's fiber bodies: kept as an sp_ProcFC */
+static int fib_cap_fc(const FiberCtx *F, int i) {
+  const Scope *e = F->encl;
+  if (!e || !e->yblk_fiber_only || !e->blk_param || !sp_streq(F->caps.v[i], e->blk_param)) return 0;
+  LocalVar *lv = scope_local((Scope *)e, F->caps.v[i]);
+  return lv && !lv->is_cell;
+}
 /* Emit the capture struct typedef and GC scan function into g_pbuf.proc_protos. */
 static void fiber_emit_cap_typedef_and_scan(const FiberCtx *F) {
   Compiler *c = F->c;
@@ -13005,6 +13024,7 @@ static void fiber_emit_cap_typedef_and_scan(const FiberCtx *F) {
   for (int i = 0; i < F->caps.n; i++) {
     LocalVar *lv = encl ? scope_local(encl, F->caps.v[i]) : NULL;
     buf_puts(pp, " ");
+    if (fib_cap_fc(F, i)) { buf_printf(pp, "sp_ProcFC c_%s;", F->caps.v[i]); continue; }
     if (lv && lv->is_cell) {
       emit_cell_elem_type(c, lv, pp);
       buf_printf(pp, " *c_%s;", F->caps.v[i]);
@@ -13030,7 +13050,9 @@ static void fiber_emit_cap_typedef_and_scan(const FiberCtx *F) {
   for (int i = 0; i < F->caps.n; i++) {
     LocalVar *lv = encl ? scope_local(encl, F->caps.v[i]) : NULL;
     TyKind ct = lv ? lv->type : TY_POLY;
-    if (lv && lv->is_cell)
+    if (fib_cap_fc(F, i))
+      buf_printf(pp, "  sp_proc_fc_scan(&_c->c_%s);\n", F->caps.v[i]);
+    else if (lv && lv->is_cell)
       buf_printf(pp, "  if (_c->c_%s) sp_gc_mark((void *)_c->c_%s);\n", F->caps.v[i], F->caps.v[i]);
     else if (fiber_cap_needs_root(ct)) {
       if (ct == TY_POLY) buf_printf(pp, "  sp_mark_rbval(_c->c_%s);\n", F->caps.v[i]);
@@ -13067,6 +13089,18 @@ static void fiber_emit_body_prologue(FiberCtx *F, NameSet *fib_locals,
     }
     for (int i = 0; i < F->caps.n; i++) {
       LocalVar *lv = encl ? scope_local(encl, F->caps.v[i]) : NULL;
+      if (fib_cap_fc(F, i)) {
+        /* (a Proc of the block's three words on this frame's stack, made again at each entry, a rewind's too: the
+           pointer is no root and no record's) */
+        const char *rn = rename_local(F->caps.v[i]);
+        buf_printf(pb, "    sp_Proc _sp_yb_%s; memset(&_sp_yb_%s, 0, sizeof _sp_yb_%s); _sp_yb_%s.fn = _fc->c_%s.fn;"
+                       " _sp_yb_%s.cap = _fc->c_%s.cap; _sp_yb_%s.cap_scan = _fc->c_%s.cap_scan;\n",
+                   rn, rn, rn, rn, F->caps.v[i], rn, F->caps.v[i], rn, F->caps.v[i]);
+        buf_printf(pb, "    sp_Proc *lv_%s = _fc->c_%s.fn ? &_sp_yb_%s : NULL;\n", rn, F->caps.v[i], rn);
+        char sk[256]; snprintf(sk, sizeof sk, "lv_%s", rn);
+        rw_skip_add(sk);
+        continue;
+      }
       if (lv && lv->is_cell) {
         buf_puts(pb, "    ");
         emit_cell_elem_type(c, lv, pb);
@@ -13268,6 +13302,8 @@ static void fiber_emit_creation(const FiberCtx *F, int size_node, Buf *b) {
       emit_indent(g_pre, g_indent);
       if (cg_is_captured(F->caps.v[i]) && sp_streq(F->cap_rn[i], F->caps.v[i]))
         buf_printf(g_pre, "_t%d->c_%s = ((%s *)_cap)->c_%s;\n", tc, F->caps.v[i], g_cg.fn.cap_struct, F->caps.v[i]);
+      else if (fib_cap_fc(F, i))
+        buf_printf(g_pre, "_t%d->c_%s = sp_proc_fc(lv_%s);\n", tc, F->caps.v[i], F->cap_rn[i]);
       else if (lv && lv->is_cell)
         buf_printf(g_pre, "_t%d->c_%s = _cell_%s;\n", tc, F->caps.v[i], F->cap_rn[i]);
       else
@@ -13365,6 +13401,7 @@ static void emit_fiber_new_here(Compiler *c, int id, Buf *b, int as_gen, int siz
   free(fib_locals.v); free(fib_decls.v); free(fib_dlocals.v);
   int rw = g_stackless_fibers && !as_gen && park_fiber_stackless(c, id);
   if (rw) rw_begin(pb, F.fname, NULL, 0, fib_frame_ins, 1);
+  else rw_skip_clear();   /* (a body not transformed: the names its prologue gave are no other function's) */
 
   /* A yield in this body reaches the lowered method's block through the cell (#3355). */
   g_cg.loop.c_depth = 0;
