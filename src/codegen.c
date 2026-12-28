@@ -11290,19 +11290,69 @@ static void rw_begin(Buf *b, const char *fname, const char *sig, size_t siglen, 
   if (sig) rw_vars_scan(sig, siglen, with_self);
   rw_vars_scan(b->p + pro_off, b->len - pro_off, with_self);
   rw_kinds_scan(b->p + pro_off, b->len - pro_off);
-  buf_puts(b, "    struct _sp_rec { int site;");
-  for (int i = 0; i < g_rw_nvar; i++) buf_printf(b, " __typeof__(%s) v%d;", g_rw_var[i], i);
-  buf_puts(b, " };\n    static const unsigned _sp_off[] = { 0");
-  int nk = 0;
-  for (int i = 0; i < g_rw_nvar; i++) if (g_rw_kind[i]) { buf_printf(b, ", offsetof(struct _sp_rec, v%d)", i); nk++; }
-  buf_puts(b, " };\n    static const unsigned char _sp_kind[] = { 0");
-  for (int i = 0; i < g_rw_nvar; i++) if (g_rw_kind[i]) buf_printf(b, ", %d", g_rw_kind[i]);
-  buf_printf(b, " };\n    static const sp_rw_desc _sp_desc = { sizeof(struct _sp_rec), %d, _sp_off + 1, _sp_kind + 1, \"%s\" };\n", nk, fname);
-  buf_puts(b, "    int _sp_site = 0; (void)_sp_site; int _sp_go = 0; (void)_sp_go; int _sp_exc_top0 = sp_exc_top; (void)_sp_exc_top0;\n");
+  /* (the record's layout, the restores and the handler depth: filled in by rw_end, which knows the locals live at
+     each site) */
+  buf_puts(b, "/*SP_RW_DESC*/");
+  buf_puts(b, "    int _sp_site = 0; (void)_sp_site; int _sp_go = 0; (void)_sp_go;/*SP_RW_EXC0*/\n");
   buf_puts(b, "    if (SP_UNLIKELY(sp_rw == SP_RW_REWIND)) {\n      struct _sp_rec *_sp_r = (struct _sp_rec *)sp_rw_pop(&_sp_desc);\n");
-  for (int i = 0; i < g_rw_nvar; i++) buf_printf(b, "      memcpy((void *)&%s, (const void *)&_sp_r->v%d, sizeof %s);\n", g_rw_var[i], i, g_rw_var[i]);
   buf_puts(b, "      switch (_sp_r->site) {/*SP_RW_CASES*/ default: abort(); }\n    }\n");
   g_rw_cases_at = b->len;
+}
+/* the last copy of a marker in the function's text replaced (text inserted ahead of it since moves it) */
+static void rw_fill(Buf *b, const char *mark, const char *text) {
+  char *at = NULL;
+  for (char *q = b->p; (q = strstr(q, mark)); q++) at = q;
+  if (!at) { fprintf(stderr, "spinel: --stackless-fibers: %s of %s is gone (internal error)\n", mark, g_rw_fname); exit(1); }
+  size_t off = (size_t)(at - b->p);
+  buf_erase(b, off, strlen(mark));
+  if (*text) buf_insert_at(b, off, text);
+}
+static int rw_reads_local(const NodeTable *nt, int n, const char *name, int depth) {
+  if (n < 0 || depth > 400) return 0;
+  NodeKind k = nt_kind(nt, n);
+  if (k == NK_DefNode || k == NK_BlockNode || k == NK_LambdaNode) return 1;   /* (a closure may read it later: kept) */
+  if ((k == NK_LocalVariableReadNode || k == NK_LocalVariableOperatorWriteNode || k == NK_LocalVariableOrWriteNode ||
+       k == NK_LocalVariableAndWriteNode || k == NK_LocalVariableTargetNode) && sp_streq(nt_str(nt, n, "name"), name)) return 1;
+  if (k == NK_ForwardingSuperNode) return 1;
+  if (k == NK_CallNode) {   /* (what reads every local: binding, eval, local_variables) */
+    const char *cn = nt_str(nt, n, "name");
+    if (cn && (sp_streq(cn, "binding") || sp_streq(cn, "eval") || sp_streq(cn, "local_variables"))) return 1;
+  }
+  int ch;
+  for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); ) if (rw_reads_local(nt, ch, name, depth + 1)) return 1;
+  return 0;
+}
+/* a plain write w of a local of this function: its variable's index, or -1 */
+static int rw_write_var(const NodeTable *nt, int w) {
+  if (w < 0 || nt_kind(nt, w) != NK_LocalVariableWriteNode || nt_int(nt, w, "depth", 0) != 0) return -1;
+  const char *nm = nt_str(nt, w, "name");
+  if (!nm) return -1;
+  char cn[256];
+  if (snprintf(cn, sizeof cn, "lv_%s", rename_local(nm)) >= (int)sizeof cn) return -1;
+  for (int i = 0; i < g_rw_nvar; i++) if (sp_streq(g_rw_var[i], cn)) return i;
+  return -1;
+}
+static void rw_site_dead(Compiler *c, int site, unsigned char *dead) {
+  const NodeTable *nt = c->nt;
+  const int *ch = NULL;
+  if (site < 0 || park_site_regions(c, site, &ch) > 0) return;
+  const int *par = comp_parent_map(c);
+  int stmt = site, q = par[site];
+  /* `x = <site>`: x, unless the site's call reads it */
+  if (q >= 0 && nt_kind(nt, q) == NK_LocalVariableWriteNode && nt_ref(nt, q, "value") == site) {
+    int v = rw_write_var(nt, q);
+    if (v >= 0 && !rw_reads_local(nt, site, nt_str(nt, q, "name"), 0)) dead[v] = 1;
+    stmt = q; q = par[q];
+  }
+  /* the statement after it, `y = e` with e not reading y: y */
+  if (q < 0 || nt_kind(nt, q) != NK_StatementsNode) return;
+  int bc = 0; const int *body = nt_arr(nt, q, "body", &bc);
+  for (int i = 0; i + 1 < bc; i++)
+    if (body[i] == stmt) {
+      int w = body[i + 1], v = rw_write_var(nt, w);
+      if (v >= 0 && !rw_reads_local(nt, nt_ref(nt, w, "value"), nt_str(nt, w, "name"), 0)) dead[v] = 1;
+      break;
+    }
 }
 static void rw_end(Compiler *c, Buf *b, const char *ret_stmt, int def_node) {
   /* every labelled statement's call wrapped, and every wrapped call labelled */
@@ -11312,6 +11362,13 @@ static void rw_end(Compiler *c, Buf *b, const char *ret_stmt, int def_node) {
               g_rw_wrapped[k] ? "not labelled" : "not instrumented");
       exit(1);
     }
+  /* the locals live at each site: all, but for one the site's own statement writes before anything reads it (its
+     assignment's target, or the next statement's when that one reads it not) -- a site outside the rescue and
+     ensure begins only, where nothing but that write follows the re-issued call */
+  int nv = g_rw_nvar;
+  unsigned char *dead = sp_xcalloc((size_t)(g_rw_max + 1) * (size_t)(nv > 0 ? nv : 1), 1), *anylive = sp_xcalloc((size_t)(nv > 0 ? nv : 1), 1);
+  for (int k = 1; k <= g_rw_max; k++) if (g_rw_labelled[k]) rw_site_dead(c, g_rw_site_node[k], dead + (size_t)k * (size_t)nv);
+  for (int k = 1; k <= g_rw_max; k++) if (g_rw_labelled[k]) for (int i = 0; i < nv; i++) if (!dead[(size_t)k * (size_t)nv + i]) anylive[i] = 1;
   Buf cases = {0};
   for (int k = 1; k <= g_rw_max; k++) {
     if (!g_rw_labelled[k]) continue;
@@ -11323,30 +11380,49 @@ static void rw_end(Compiler *c, Buf *b, const char *ret_stmt, int def_node) {
       for (int j = 0; j < g_rw_ndisp; j++) if (g_rw_disp[j] == ch[r]) seen = 1;
       if (!seen) { fprintf(stderr, "spinel: --stackless-fibers: site %d of %s: region %d emitted no dispatch (internal error)\n", k, g_rw_fname, ch[r]); exit(1); }
     }
-    if (nch) buf_printf(&cases, " case %d: _sp_go = %d; goto _sp_rg%d;", k, k, ch[0]);
-    else buf_printf(&cases, " case %d: goto _sp_rs%d;", k, k);
+    buf_printf(&cases, " case %d:", k);
+    for (int i = 0; i < nv; i++) if (!dead[(size_t)k * (size_t)nv + i]) buf_printf(&cases, " %s = _sp_r->v%d;", g_rw_var[i], i);
+    if (nch) buf_printf(&cases, " _sp_go = %d; goto _sp_rg%d;", k, ch[0]);
+    else buf_printf(&cases, " goto _sp_rs%d;", k);
   }
-  if (cases.len) {
-    /* (found again: text inserted ahead of it since, by preludes or post-passes, moves it) */
-    const char *mark = "/*SP_RW_CASES*/";
-    char *at = NULL;
-    for (char *q = b->p; (q = strstr(q, mark)); q++) at = q;
-    if (!at) { fprintf(stderr, "spinel: --stackless-fibers: the rewind switch of %s is gone (internal error)\n", g_rw_fname); exit(1); }
-    size_t off = (size_t)(at - b->p);
-    buf_erase(b, off, strlen(mark));
-    buf_insert_at(b, off, cases.p);
-  }
-  else {
-    char *at = NULL;
-    for (char *q = b->p; (q = strstr(q, "/*SP_RW_CASES*/")); q++) at = q;
-    if (at) buf_erase(b, (size_t)(at - b->p), strlen("/*SP_RW_CASES*/"));
-  }
+  rw_fill(b, "/*SP_RW_CASES*/", cases.p ? cases.p : "");
   free(cases.p);
+  /* the record: the locals live at some site, by their own types; how the collector traces each */
+  Buf desc = {0};
+  buf_puts(&desc, "    struct _sp_rec { int site;");
+  for (int i = 0; i < nv; i++) if (anylive[i]) buf_printf(&desc, " __typeof__(%s) v%d;", g_rw_var[i], i);
+  buf_puts(&desc, " };\n    static const unsigned _sp_off[] = { 0");
+  int nk = 0;
+  for (int i = 0; i < nv; i++) if (anylive[i] && g_rw_kind[i]) { buf_printf(&desc, ", offsetof(struct _sp_rec, v%d)", i); nk++; }
+  buf_puts(&desc, " };\n    static const unsigned char _sp_kind[] = { 0");
+  for (int i = 0; i < nv; i++) if (anylive[i] && g_rw_kind[i]) buf_printf(&desc, ", %d", g_rw_kind[i]);
+  buf_printf(&desc, " };\n    static const sp_rw_desc _sp_desc = { sizeof(struct _sp_rec), %d, _sp_off + 1, _sp_kind + 1, \"%s\" };\n", nk, g_rw_fname);
+  rw_fill(b, "/*SP_RW_DESC*/", desc.p);
+  free(desc.p);
+  /* the handler depth to go back to: only where the function arms handlers of its own (a callee gives back its own) */
+  const char *body = b->p + g_rw_cases_at;
+  int arms = strstr(body, "setjmp(") || strstr(body, "sp_exc_top++") || strstr(body, "sp_exc_enter(");
+  rw_fill(b, "/*SP_RW_EXC0*/", arms ? " int _sp_exc_top0 = sp_exc_top; (void)_sp_exc_top0;" : "");
   buf_printf(b, "    %s   /* (the normal end: _sp_spill is reached only by a goto) */\n", ret_stmt);
-  buf_puts(b, "  _sp_spill: {\n    sp_exc_top = _sp_exc_top0;   /* (the handlers of the begins it leaves: they are armed again on the rewind) */\n"
-             "    struct _sp_rec *_sp_w = (struct _sp_rec *)sp_rw_push(&_sp_desc);\n    _sp_w->site = _sp_site;\n");
-  for (int i = 0; i < g_rw_nvar; i++) buf_printf(b, "    memcpy((void *)&_sp_w->v%d, (const void *)&%s, sizeof %s);\n", i, g_rw_var[i], g_rw_var[i]);
+  buf_puts(b, "  _sp_spill: {\n");
+  if (arms) buf_puts(b, "    sp_exc_top = _sp_exc_top0;   /* (the handlers of the begins it leaves: they are armed again on the rewind) */\n");
+  buf_puts(b, "    struct _sp_rec *_sp_w = (struct _sp_rec *)sp_rw_push(&_sp_desc);\n    _sp_w->site = _sp_site;\n");
+  /* the stores: the same for every site, or by site where some local is dead at one */
+  int uniform = 1;
+  for (int k = 1; k <= g_rw_max && uniform; k++) if (g_rw_labelled[k]) for (int i = 0; i < nv; i++) if (anylive[i] && dead[(size_t)k * (size_t)nv + i]) uniform = 0;
+  if (uniform) { for (int i = 0; i < nv; i++) if (anylive[i]) buf_printf(b, "    _sp_w->v%d = %s;\n", i, g_rw_var[i]); }
+  else {
+    buf_puts(b, "    switch (_sp_site) {");
+    for (int k = 1; k <= g_rw_max; k++) {
+      if (!g_rw_labelled[k]) continue;
+      buf_printf(b, " case %d:", k);
+      for (int i = 0; i < nv; i++) if (!dead[(size_t)k * (size_t)nv + i]) buf_printf(b, " _sp_w->v%d = %s;", i, g_rw_var[i]);
+      buf_puts(b, " break;");
+    }
+    buf_puts(b, " }\n");
+  }
   buf_printf(b, "    %s\n  }\n", ret_stmt);
+  free(dead); free(anylive);
   (void)c; (void)def_node;
   rw_pop();
 }

@@ -1755,6 +1755,8 @@ static int ph_plain(const NodeTable *nt, int n) {
     default: return 0;
   }
 }
+static ANameHash *ph_names_cur;   /* (the names of desugar_park_hoist's run, for ph_branch_write) */
+static int ph_stmts(Compiler *c, NodeTable *nt, ANameHash *names, int st, int blk);
 /* a call's operands in the order Ruby evaluates them: its receiver, its arguments, a keyword hash's values (a plain
    key each); 0 where one cannot move (a splat, a block argument, forwarding, a double splat) */
 typedef struct { int holder, kind, idx; } PhOp;   /* kind 0: holder's receiver; 1: ArgumentsNode holder's idx; 2: AssocNode holder's value */
@@ -1797,6 +1799,66 @@ static void ph_set(NodeTable *nt, PhOp o, int v) {
   nt_node_set_arr(nt, o.holder, "arguments", na, ac);
   free(na);
 }
+/* `v = <if>` whose branches end in a value each (an else at every level): the write moved into each branch, its last
+   statement's value written instead, so a branch's call that may park is a statement's (the if's value, and so the
+   statement's, stays the written one). The write node itself goes to the first branch: no node is left holding the if. */
+static int ph_branch_write(Compiler *c, NodeTable *nt, int w, int ifn, int first, int blk) {
+  NodeKind k = nt_kind(nt, ifn);
+  if (k != NK_IfNode && k != NK_UnlessNode) return 0;
+  int th = nt_ref(nt, ifn, "statements");
+  int el = nt_ref(nt, ifn, k == NK_IfNode ? "subsequent" : "else_clause");
+  if (th < 0 || el < 0 || nt_kind(nt, th) != NK_StatementsNode) return 0;
+  int tc = 0; nt_arr(nt, th, "body", &tc);
+  if (tc <= 0) return 0;
+  int es = -1;
+  if (nt_kind(nt, el) == NK_ElseNode) {
+    es = nt_ref(nt, el, "statements");
+    int ec = 0;
+    if (es < 0 || nt_kind(nt, es) != NK_StatementsNode || (nt_arr(nt, es, "body", &ec), ec <= 0)) return 0;
+  }
+  else if (nt_kind(nt, el) != NK_IfNode) return 0;
+  /* (checked whole before any edit: an elsif chain's last level too) */
+  if (es < 0) {
+    for (int e = el; ; ) {
+      if (nt_kind(nt, e) != NK_IfNode) return 0;
+      int t2 = nt_ref(nt, e, "statements"), e2 = nt_ref(nt, e, "subsequent"), c2 = 0;
+      if (t2 < 0 || nt_kind(nt, t2) != NK_StatementsNode || (nt_arr(nt, t2, "body", &c2), c2 <= 0) || e2 < 0) return 0;
+      if (nt_kind(nt, e2) == NK_ElseNode) {
+        int s2 = nt_ref(nt, e2, "statements"), c3 = 0;
+        if (s2 < 0 || nt_kind(nt, s2) != NK_StatementsNode || (nt_arr(nt, s2, "body", &c3), c3 <= 0)) return 0;
+        break;
+      }
+      e = e2;
+    }
+  }
+  int lists[2] = { th, es };
+  for (int b = 0; b < 2; b++) {
+    int st = lists[b];
+    if (st < 0) { if (!ph_branch_write(c, nt, w, el, 0, blk)) return 0; continue; }
+    int bc = 0; const int *body = nt_arr(nt, st, "body", &bc);
+    int last = body[bc - 1], nw = w;
+    if (!(first && b == 0)) {
+      int base = nt->count;
+      nw = nt_new_node(nt, "LocalVariableWriteNode");
+      if (nw < 0) return 0;
+      comp_stamp_nodes_from(c, base, w);
+      nt_node_set_str(nt, nw, "name", nt_str(nt, w, "name"));
+      nt_node_set_int(nt, nw, "depth", nt_int(nt, w, "depth", 0));
+      long long dc = nt_int(nt, w, "decl", -1);
+      if (dc >= 0) nt_node_set_int(nt, nw, "decl", dc);
+      nt_node_set_int(nt, nw, "node_line", nt_int(nt, last, "node_line", 0));
+      nt_node_set_int(nt, nw, "node_file", nt_int(nt, last, "node_file", 0));
+    }
+    nt_node_set_ref(nt, nw, "value", last);
+    int *nb = sp_xmalloc(sizeof(int) * (size_t)bc);
+    memcpy(nb, nt_arr(nt, st, "body", &bc), sizeof(int) * (size_t)bc);
+    nb[bc - 1] = nw;
+    nt_node_set_arr(nt, st, "body", nb, bc);
+    free(nb);
+    for (int round = 0; round < 16; round++) if (!ph_stmts(c, nt, ph_names_cur, st, blk)) break;
+  }
+  return 1;
+}
 /* one StatementsNode's park sites, one round: a statement's call that may park has its operands that are not plain
    reads moved into temps ahead of it (a rewind re-issues the call: they must not run again); a statement's call that
    does not park but has an operand that may, the operands up to the last such moved likewise (then a statement of
@@ -1810,6 +1872,18 @@ static int ph_stmts(Compiler *c, NodeTable *nt, ANameHash *names, int st, int bl
     int s = nt_arr(nt, st, "body", &bc)[i];   /* (re-read: new nodes may move the arrays) */
     int call = -1;
     NodeKind sk = nt_kind(nt, s);
+    /* `v = c ? A : B` whose branch may park: `if c then v = A else v = B end` */
+    if (sk == NK_LocalVariableWriteNode) {
+      int iv = nt_ref(nt, s, "value");
+      NodeKind ik = iv >= 0 ? nt_kind(nt, iv) : NK_NONE;
+      if ((ik == NK_IfNode || ik == NK_UnlessNode) && ph_reaches(nt, iv, names, 0) &&
+          !ph_reaches(nt, nt_ref(nt, iv, "predicate"), names, 0) && ph_branch_write(c, nt, s, iv, 1, blk)) {
+        SP_VEC_ENSURE(nb, cnb, nnb + 1, 16);
+        nb[nnb++] = iv;
+        changed++;
+        continue;
+      }
+    }
     if (sk == NK_CallNode) call = s;
     else if ((sk == NK_LocalVariableWriteNode || sk == NK_InstanceVariableWriteNode) && nt_kind(nt, nt_ref(nt, s, "value")) == NK_CallNode) call = nt_ref(nt, s, "value");
     else if (sk == NK_ReturnNode) {
@@ -1892,7 +1966,14 @@ int desugar_park_hoist(Compiler *c) {
     }
     if (!grew) break;
   }
-  int changed = ph_walk(c, nt, &names, nt->root_id, -1, 0);
+  ph_names_cur = &names;
+  int changed = 0, nprog = 0;
+  /* (every file's program: a required file's tree is a program of its own) */
+  { int np = 0; const int *pv = nt_nodes_of_kind(nt, NK_ProgramNode, &np);
+    int *progs = sp_xmalloc(sizeof(int) * (size_t)(np > 0 ? np : 1)); memcpy(progs, pv, sizeof(int) * (size_t)np); nprog = np;
+    for (int i = 0; i < nprog; i++) changed += ph_walk(c, nt, &names, progs[i], -1, 0);
+    free(progs); }
+  ph_names_cur = NULL;
   anh_free(&names);
   return changed;
 }

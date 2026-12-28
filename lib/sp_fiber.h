@@ -151,16 +151,17 @@ sp_Fiber *sp_Fiber_new_stackless_cap(void (*body)(sp_Fiber *), size_t cap_size, 
 /* The stackless fiber running now, and the fiber whose stack it runs on. sp_fiber_current stays that fiber (a whole
    sp_Fiber, which the runtime's switches and per-fiber state read); Fiber.current and Fiber.yield go by these. */
 extern SP_TLS sp_Fiber *sp_sfiber_cur, *sp_sfiber_owner;
-static inline void *sp_rw_push(const sp_rw_desc *d) {
+static inline SP_ALWAYS_INLINE void *sp_rw_push(const sp_rw_desc *d) {
   sp_Fiber *f = sp_sfiber_cur;
   size_t total = ((d->size + 7u) & ~(size_t)7u) + sizeof d;
-  if (SP_UNLIKELY(!f || f->sl_len + total > f->sl_cap)) return sp_rw_push_slow(d);
-  unsigned char *r = (unsigned char *)f->sl_frames + f->sl_len;
+  unsigned len = f ? f->sl_len : 0;
+  if (SP_UNLIKELY(!f || len + total > f->sl_cap)) return sp_rw_push_slow(d);
+  unsigned char *r = (unsigned char *)f->sl_frames + len;
+  f->sl_len = len + (unsigned)total;   /* (ahead of the descriptor's store, which could alias it) */
   memcpy(r + total - sizeof d, &d, sizeof d);
-  f->sl_len += (unsigned)total;
   return r;
 }
-static inline void *sp_rw_pop(const sp_rw_desc *d) {
+static inline SP_ALWAYS_INLINE void *sp_rw_pop(const sp_rw_desc *d) {
   sp_Fiber *f = sp_sfiber_cur;
   size_t total = ((d->size + 7u) & ~(size_t)7u) + sizeof d;
   const sp_rw_desc *rd;
