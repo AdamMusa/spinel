@@ -44,6 +44,7 @@ typedef struct {
   Compiler *c;
   const NodeTable *nt;
   const int *par;
+  int *rpar;   /* (the plan's: each node's parent in the tree the program reaches, an orphan's holder never) */
   int ns, nb, procs, hub_base, nnames, nv;
   int *blk_of;              /* [nn] BlockNode/LambdaNode id -> lifted block index, else -1 */
   int *blk_node, *blk_call; /* [nb] */
@@ -1443,6 +1444,14 @@ static int pl_pure(const NodeTable *nt, int n) {
       for (int i = 0; i < pc; i++) if (!pl_pure(nt, ps[i])) return 0;
       return 1;
     }
+    case NK_KeywordHashNode: case NK_HashNode: {
+      int ec = 0; const int *es = nt_arr(nt, n, "elements", &ec);
+      for (int i = 0; i < ec; i++) {
+        if (nt_kind(nt, es[i]) != NK_AssocNode) return 0;
+        if (!pl_pure(nt, nt_ref(nt, es[i], "key")) || !pl_pure(nt, nt_ref(nt, es[i], "value"))) return 0;
+      }
+      return 1;
+    }
     case NK_EmbeddedStatementsNode: { int st = nt_ref(nt, n, "statements"), bc = 0; const int *bs = st >= 0 ? nt_arr(nt, st, "body", &bc) : NULL; return bc <= 1 && (bc == 0 || pl_pure(nt, bs[0])); }
     case NK_LocalVariableReadNode: case NK_InstanceVariableReadNode: case NK_SelfNode: case NK_IntegerNode:
     case NK_FloatNode: case NK_StringNode: case NK_SymbolNode: case NK_NilNode: case NK_TrueNode: case NK_FalseNode:
@@ -1470,6 +1479,7 @@ static int pl_has_kind_except(PK *p, int n, int site, int anc_only, const int *a
 /* The statement a rewind re-issues site n from, or -1 where the transform cannot (a site in an expression with other
    effects ahead of it, in a block, under a rescue or an ensure); root: the function's body node */
 static int pl_chain_tmp[32], pl_nchain_tmp;
+
 /* the protected body of a region: a begin's statements, or the block body of a `loop do` call */
 static int pl_region_body(const NodeTable *nt, int r) {
   if (nt_kind(nt, r) == NK_BeginNode) return nt_ref(nt, r, "statements");
@@ -1480,12 +1490,14 @@ static int pl_site_stmt(PK *p, int n, int root) {
   pl_nchain_tmp = 0;
   const NodeTable *nt = p->nt;
   if (nt_ref(nt, n, "block") >= 0) return -1;
+  /* (a receiver or an argument that is not a plain read is moved ahead of the statement into a temp by
+     desugar_park_hoist, where the call can park: one left here the transform cannot re-issue) */
   if (!pl_pure(nt, nt_ref(nt, n, "receiver"))) return -1;
   int args = nt_ref(nt, n, "arguments"), ac = 0;
   const int *av = args >= 0 ? nt_arr(nt, args, "arguments", &ac) : NULL;
   for (int i = 0; i < ac; i++) if (!pl_pure(nt, av[i])) return -1;
   int anc[64], nanc = 0, stmt = -1, x = n, region = -1;
-  for (int q = p->par[x]; q >= 0; x = q, q = p->par[q]) {
+  for (int q = p->rpar[x]; q >= 0; x = q, q = p->rpar[q]) {
     NodeKind qk = nt_kind(nt, q);
     if (qk == NK_StatementsNode) { stmt = x; region = x; break; }
     if ((qk == NK_IfNode || qk == NK_UnlessNode || qk == NK_WhileNode || qk == NK_UntilNode) && nt_ref(nt, q, "predicate") == x) { stmt = q; region = x; break; }
@@ -1500,13 +1512,13 @@ static int pl_site_stmt(PK *p, int n, int root) {
   if (pl_has_kind_except(p, region, n, 1, anc, nanc)) return -1;
   /* the statement's own nesting, up to the body: plain control flow only */
   int rev[32], nrev = 0;
-  for (int y = stmt, q = p->par[y]; q >= 0 && y != root; y = q, q = p->par[q]) {
+  for (int y = stmt, q = p->rpar[y]; q >= 0 && y != root; y = q, q = p->rpar[q]) {
     NodeKind qk = nt_kind(nt, q);
     if (q == root) break;
     if (qk == NK_StatementsNode || qk == NK_IfNode || qk == NK_UnlessNode || qk == NK_ElseNode || qk == NK_WhileNode || qk == NK_UntilNode) continue;
     if (qk == NK_BeginNode && nt_ref(nt, q, "statements") == y) {
       /* a site in the protected body of a begin, itself a statement (or the body) */
-      int bq = p->par[q];
+      int bq = p->rpar[q];
       int stmt_level = q == root || (bq >= 0 && (nt_kind(nt, bq) == NK_StatementsNode || nt_kind(nt, bq) == NK_DefNode));
       if (!stmt_level || nrev >= 32) return -1;
       if (nt_ref(nt, q, "rescue_clause") >= 0 || nt_ref(nt, q, "ensure_clause") >= 0) rev[nrev++] = q;
@@ -1516,9 +1528,9 @@ static int pl_site_stmt(PK *p, int n, int root) {
     if (qk == NK_DefNode || (qk == NK_BlockNode && q == root)) break;
     /* `loop do ... end`: a rescue StopIteration region around a plain loop, its block spliced (no loop state) */
     if (qk == NK_BlockNode && nt_ref(nt, q, "body") == y && p->blk_of[q] < 0) {
-      int lc = p->par[q];
+      int lc = p->rpar[q];
       const char *ln = lc >= 0 && nt_kind(nt, lc) == NK_CallNode ? nt_str(nt, lc, "name") : NULL;
-      int lp = lc >= 0 ? p->par[lc] : -1;
+      int lp = lc >= 0 ? p->rpar[lc] : -1;
       if (ln && sp_streq(ln, "loop") && nt_ref(nt, lc, "receiver") < 0 && nt_ref(nt, lc, "arguments") < 0 &&
           pk_targets(p, lc) == 0 && lp >= 0 && nt_kind(nt, lp) == NK_StatementsNode && nrev < 32) {
         rev[nrev++] = lc;
@@ -1538,6 +1550,22 @@ void an_park_plan(Compiler *c) {
   PK p;
   memset(&p, 0, sizeof p);
   p.c = c; p.nt = c->nt; p.par = comp_parent_map(c); p.ns = c->nscopes;
+  /* (a tree parent map for the sites' statements: nt_parents answers the highest holder, which can be a node an
+     edit left holding a child it no longer stands in the tree for -- a tail `return x` made x) */
+  {
+    int nnr = p.nt->count;
+    p.rpar = sp_xmalloc(sizeof(int) * ((size_t)nnr + 1));
+    for (int i = 0; i < nnr; i++) p.rpar[i] = -1;
+    int *stk = sp_xmalloc(sizeof(int) * ((size_t)nnr + 1)), sp = 0;
+    unsigned char *seen = sp_xcalloc((size_t)nnr + 1, 1);
+    if (p.nt->root_id >= 0) { stk[sp++] = p.nt->root_id; seen[p.nt->root_id] = 1; }
+    while (sp > 0) {
+      int u = stk[--sp], ch;
+      for (NtChildIter it = nt_children(p.nt, u); nt_child_next(p.nt, &it, &ch); )
+        if (ch >= 0 && ch < nnr && !seen[ch]) { seen[ch] = 1; p.rpar[ch] = u; stk[sp++] = ch; }
+    }
+    free(stk); free(seen);
+  }
   pk_build(&p);
   pl_pk = &p;
   int nn = p.nt->count;
@@ -1578,9 +1606,13 @@ void an_park_plan(Compiler *c) {
       if ((rc0 && sp_streq(rc0, "Fiber")) || tc) { off_why = "the program keeps fiber-local state (Thread.current[], Fiber[])"; off_at = n; break; }
     }
     if (recv < 0) continue;
-    if (sp_streq(nm, "transfer") || sp_streq(nm, "kill") || sp_streq(nm, "backtrace") || sp_streq(nm, "backtrace_locations") ||
-        sp_streq(nm, "storage") || sp_streq(nm, "storage=") || sp_streq(nm, "blocking?") ||
-        (sp_streq(nm, "raise") && (infer_type(c, recv) == TY_FIBER || infer_type(c, recv) == TY_POLY))) {
+    /* (names only a Fiber answers count on a boxed receiver too; names other classes have -- an Exception's
+       backtrace, a Thread's -- only on a receiver typed a Fiber) */
+    TyKind rt0 = infer_type(c, recv);
+    int fib_only = sp_streq(nm, "transfer") || sp_streq(nm, "kill") || sp_streq(nm, "raise");
+    int shared = sp_streq(nm, "backtrace") || sp_streq(nm, "backtrace_locations") || sp_streq(nm, "storage") ||
+                 sp_streq(nm, "storage=") || sp_streq(nm, "blocking?");
+    if ((fib_only && (rt0 == TY_FIBER || rt0 == TY_POLY || rt0 == TY_UNKNOWN)) || (shared && rt0 == TY_FIBER)) {
       off_why = "the program may transfer to, kill, raise into, or read the storage of a fiber"; off_at = n; break;
     }
   }
@@ -1618,8 +1650,13 @@ void an_park_plan(Compiler *c) {
       }
       if (v < p.ns) {
         const Scope *m = &c->scopes[v];
-        if (m->env_host || m->is_proc_form || m->is_lowered_yield || m->entry != ENTRY_NONE || m->is_ext_entry ||
-            scope_creates_returning_proc(c, v)) { why = "a method the transform does not handle yet (a proc form, an env, a proc-return frame, a run-time version entry)"; why_at = m->def_node; break; }
+        /* a run-time version entry only picks the version the cells name, calls it and returns what it answers:
+           an unwind passes through it, and a rewind re-issues it into the same version (not transformed) */
+        if (m->entry != ENTRY_NONE) continue;
+        const char *mw = m->env_host ? "a define_method body (an env)" : m->is_proc_form ? "a proc form" :
+                         m->is_lowered_yield ? "a lowered yield" : m->entry != ENTRY_NONE ? "a run-time version entry" :
+                         m->is_ext_entry ? "an external entry" : scope_creates_returning_proc(c, v) ? "a method with a proc-return frame" : NULL;
+        if (mw) { static char wb[160]; snprintf(wb, sizeof wb, "a method the transform does not handle yet: %s", mw); why = wb; why_at = m->def_node; break; }
       }
       cand[v] = 1;
     }
@@ -1674,10 +1711,182 @@ void an_park_plan(Compiler *c) {
   }
   for (int i = 0; i < nn; i++) free(tchain[i]);
   free(tchain); free(tn);
-  free(cut); free(mp); free(re); free(q); free(own); free(cand); free(site_of);
+  free(cut); free(mp); free(re); free(q); free(own); free(cand); free(site_of); free(p.rpar);
   free(roff); free(radj); free(reid); free(off); free(adj); free(eid);
   free(p.blk_of); free(p.blk_node); free(p.blk_call); free(p.blk_kind); free(p.names);
   free(p.tbuf); free(p.pf_src); free(p.stamp); free(p.poly_call); free(p.ew); free(p.ebk);
   free(p.ef); free(p.et); free(p.es); free(p.seed); free(p.seed_site); free(p.op); free(p.roots);
   pl_pk = NULL;
+}
+
+
+/* ---- desugar_park_hoist (--stackless-fibers) ----------------------------------------------------------------
+   A call that may park, with a receiver or an argument that is not a plain read, becomes `t = that; call(t)`: the
+   transform re-issues a parked call on a rewind, so what it is passed must be read again, not computed again. Only
+   where the order of evaluation stays Ruby's: a call that is a statement, or the value of an assignment or of a
+   return, whose receiver and arguments run first anyway; and only for a call of a name that may reach a
+   Fiber.yield, by names (a cheap bound taken before inference: the defs whose bodies call such a name). */
+static int ph_reaches(const NodeTable *nt, int n, ANameHash *names, int depth) {
+  if (n < 0 || depth > 400) return 0;
+  NodeKind k = nt_kind(nt, n);
+  if (k == NK_DefNode) return 0;
+  if (k == NK_CallNode) {
+    const char *nm = nt_str(nt, n, "name");
+    if (nm && (anh_has(names, nm) || pk_is_fiber_yield(nt, n))) return 1;
+  }
+  if (k == NK_YieldNode && anh_has(names, "__yield__")) return 1;
+  int ch;
+  for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); ) if (ph_reaches(nt, ch, names, depth + 1)) return 1;
+  return 0;
+}
+static int ph_plain(const NodeTable *nt, int n) {
+  if (n < 0) return 1;
+  switch (nt_kind(nt, n)) {
+    case NK_LocalVariableReadNode: case NK_InstanceVariableReadNode: case NK_SelfNode: case NK_IntegerNode:
+    case NK_FloatNode: case NK_StringNode: case NK_SymbolNode: case NK_NilNode: case NK_TrueNode: case NK_FalseNode:
+    case NK_ConstantReadNode: case NK_ConstantPathNode:
+      return 1;
+    default: return 0;
+  }
+}
+/* a call's operands in the order Ruby evaluates them: its receiver, its arguments, a keyword hash's values (a plain
+   key each); 0 where one cannot move (a splat, a block argument, forwarding, a double splat) */
+typedef struct { int holder, kind, idx; } PhOp;   /* kind 0: holder's receiver; 1: ArgumentsNode holder's idx; 2: AssocNode holder's value */
+static int ph_ops(const NodeTable *nt, int call, PhOp *ops, int cap, int *nops) {
+  int n = 0;
+  if (nt_ref(nt, call, "receiver") >= 0 && n < cap) ops[n++] = (PhOp){ call, 0, 0 };
+  int args = nt_ref(nt, call, "arguments"), ac = 0;
+  const int *av = args >= 0 ? nt_arr(nt, args, "arguments", &ac) : NULL;
+  for (int j = 0; j < ac; j++) {
+    NodeKind ak = nt_kind(nt, av[j]);
+    if (ak == NK_SplatNode || ak == NK_BlockArgumentNode || ak == NK_ForwardingArgumentsNode) return 0;
+    if (ak == NK_KeywordHashNode) {
+      int ec = 0; const int *es = nt_arr(nt, av[j], "elements", &ec);
+      for (int e = 0; e < ec; e++) {
+        if (nt_kind(nt, es[e]) != NK_AssocNode || !ph_plain(nt, nt_ref(nt, es[e], "key"))) return 0;
+        if (n >= cap) return 0;
+        ops[n++] = (PhOp){ es[e], 2, 0 };
+      }
+      continue;
+    }
+    if (n >= cap) return 0;
+    ops[n++] = (PhOp){ args, 1, j };
+  }
+  *nops = n;
+  return 1;
+}
+static int ph_get(const NodeTable *nt, PhOp o) {
+  if (o.kind == 0) return nt_ref(nt, o.holder, "receiver");
+  if (o.kind == 2) return nt_ref(nt, o.holder, "value");
+  int ac = 0; const int *av = nt_arr(nt, o.holder, "arguments", &ac);
+  return o.idx < ac ? av[o.idx] : -1;
+}
+static void ph_set(NodeTable *nt, PhOp o, int v) {
+  if (o.kind == 0) { nt_node_set_ref(nt, o.holder, "receiver", v); return; }
+  if (o.kind == 2) { nt_node_set_ref(nt, o.holder, "value", v); return; }
+  int ac = 0; const int *av = nt_arr(nt, o.holder, "arguments", &ac);
+  int *na = sp_xmalloc(sizeof(int) * (size_t)(ac > 0 ? ac : 1));
+  memcpy(na, av, sizeof(int) * (size_t)ac);
+  na[o.idx] = v;
+  nt_node_set_arr(nt, o.holder, "arguments", na, ac);
+  free(na);
+}
+/* one StatementsNode's park sites, one round: a statement's call that may park has its operands that are not plain
+   reads moved into temps ahead of it (a rewind re-issues the call: they must not run again); a statement's call that
+   does not park but has an operand that may, the operands up to the last such moved likewise (then a statement of
+   its own, the next round's); in Ruby's order of evaluation both ways */
+static int ph_stmts(Compiler *c, NodeTable *nt, ANameHash *names, int st, int blk) {
+  int bc = 0;
+  nt_arr(nt, st, "body", &bc);
+  if (bc <= 0) return 0;
+  int changed = 0, *nb = NULL, nnb = 0, cnb = 0;
+  for (int i = 0; i < bc; i++) {
+    int s = nt_arr(nt, st, "body", &bc)[i];   /* (re-read: new nodes may move the arrays) */
+    int call = -1;
+    NodeKind sk = nt_kind(nt, s);
+    if (sk == NK_CallNode) call = s;
+    else if ((sk == NK_LocalVariableWriteNode || sk == NK_InstanceVariableWriteNode) && nt_kind(nt, nt_ref(nt, s, "value")) == NK_CallNode) call = nt_ref(nt, s, "value");
+    else if (sk == NK_ReturnNode) {
+      int ra = nt_ref(nt, s, "arguments"), rc = 0;
+      const int *rv = ra >= 0 ? nt_arr(nt, ra, "arguments", &rc) : NULL;
+      if (rc == 1 && nt_kind(nt, rv[0]) == NK_CallNode) call = rv[0];
+    }
+    PhOp ops[24]; int nops = 0, upto = -1;
+    if (call >= 0 && nt_ref(nt, call, "block") < 0 && ph_ops(nt, call, ops, 24, &nops)) {
+      const char *nm = nt_str(nt, call, "name");
+      /* (a setter, an index write or an operator parks as an operand's statement only: its value is the assigned
+         one, which codegen keeps) */
+      size_t nl = nm ? strlen(nm) : 0;
+      int ident = nm && nl && (nm[0] == '_' || (nm[0] >= 'a' && nm[0] <= 'z') || (nm[0] >= 'A' && nm[0] <= 'Z')) && nm[nl - 1] != '=';
+      if (ident && (anh_has(names, nm) || pk_is_fiber_yield(nt, call))) upto = nops - 1;
+      else for (int j = nops - 1; j >= 0; j--) if (ph_reaches(nt, ph_get(nt, ops[j]), names, 0)) { upto = j; break; }
+    }
+    for (int j = 0; j <= upto; j++) {
+      int val = ph_get(nt, ops[j]);
+      if (ph_plain(nt, val)) continue;
+      char tname[64];
+      snprintf(tname, sizeof tname, "__ph_%d_%d", call, j);
+      int base = nt->count;
+      int tw = nt_new_node(nt, "LocalVariableWriteNode"), rd = nt_new_node(nt, "LocalVariableReadNode");
+      if (tw < 0 || rd < 0) break;
+      comp_stamp_nodes_from(c, base, call);   /* (the call's scope and class body) */
+      scope_local_intern(comp_scope_of(c, call), tname);
+      nt_node_set_str(nt, tw, "name", tname); nt_node_set_ref(nt, tw, "value", val);
+      nt_node_set_str(nt, rd, "name", tname);
+      long long ln = nt_int(nt, val, "node_line", 0), fl = nt_int(nt, val, "node_file", 0);
+      nt_node_set_int(nt, tw, "node_line", ln); nt_node_set_int(nt, tw, "node_file", fl);
+      nt_node_set_int(nt, rd, "node_line", ln); nt_node_set_int(nt, rd, "node_file", fl);
+      /* (in a block, a declaration of the block's own; the name, unique to the call, needs no slot of its tag) */
+      if (blk >= 0 && (nt_kind(nt, blk) == NK_BlockNode || nt_kind(nt, blk) == NK_LambdaNode)) {
+        nt_node_set_int(nt, tw, "decl", blk); nt_node_set_int(nt, rd, "decl", blk);
+      }
+      ph_set(nt, ops[j], rd);
+      SP_VEC_ENSURE(nb, cnb, nnb + 1, 16);
+      nb[nnb++] = tw;
+      changed++;
+    }
+    SP_VEC_ENSURE(nb, cnb, nnb + 1, 16);
+    nb[nnb++] = s;
+  }
+  if (changed) nt_node_set_arr(nt, st, "body", nb, nnb);
+  free(nb);
+  return changed;
+}
+static int ph_walk(Compiler *c, NodeTable *nt, ANameHash *names, int n, int blk, int depth) {
+  if (n < 0 || depth > 2000) return 0;
+  NodeKind k = nt_kind(nt, n);
+  if (k == NK_ClassNode || k == NK_ModuleNode || k == NK_SingletonClassNode || k == NK_ProgramNode ||
+      k == NK_DefNode || k == NK_BlockNode || k == NK_LambdaNode) blk = n;
+  int changed = 0, ch;
+  int kids[64], nk = 0;
+  for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); ) {
+    if (nk < 64) kids[nk++] = ch;
+    else changed += ph_walk(c, nt, names, ch, blk, depth + 1);
+  }
+  for (int i = 0; i < nk; i++) changed += ph_walk(c, nt, names, kids[i], blk, depth + 1);
+  if (k == NK_StatementsNode)
+    for (int round = 0; round < 16; round++) { int d = ph_stmts(c, nt, names, n, blk); changed += d; if (!d) break; }
+  return changed;
+}
+int desugar_park_hoist(Compiler *c) {
+  if (!g_stackless_fibers) return 0;
+  NodeTable *nt = (NodeTable *)c->nt;
+  /* the names that may reach a park: defs whose bodies call one, to a fixpoint (a block that reaches one makes the
+     names that run blocks -- call, and yield as __yield__ -- reach one) */
+  ANameHash names; memset(&names, 0, sizeof names);
+  for (int round = 0; round < 64; round++) {
+    int grew = 0;
+    NT_FOREACH_KIND(nt, NK_DefNode, d) {
+      const char *dn = nt_str(nt, d, "name");
+      if (!dn || anh_has(&names, dn)) continue;
+      if (ph_reaches(nt, nt_ref(nt, d, "body"), &names, 0)) { anh_add(&names, dn); grew = 1; }
+    }
+    if (!anh_has(&names, "call")) {
+      NT_FOREACH_KIND(nt, NK_BlockNode, b) if (ph_reaches(nt, nt_ref(nt, b, "body"), &names, 0)) { anh_add(&names, "call"); anh_add(&names, "__yield__"); grew = 1; break; }
+    }
+    if (!grew) break;
+  }
+  int changed = ph_walk(c, nt, &names, nt->root_id, -1, 0);
+  anh_free(&names);
+  return changed;
 }

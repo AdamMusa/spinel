@@ -69432,6 +69432,8 @@ void analyze_program(Compiler *c) {
   elab_note_const_writes(c);   /* before any pass drops or rewrites one (lr_const_seen) */
   AN_PHASE("desugar_register", an_phase_desugar_register(c));
   AN_PHASE("class_structure", an_phase_class_structure(c));
+  /* park(f(x)) -> t = f(x); park(t), on the scopes the structure built, before inference (--stackless-fibers) */
+  if (g_stackless_fibers) AN_PHASE("park_hoist", desugar_park_hoist(c));
   AN_STEP_V("resolve_yielder_args", resolve_yielder_args(c));
   if (c->n_cext_extensions) { AN_STEP_V("register_cext_layouts", register_cext_layouts(c)); inherit_cext_layouts(c); }
   AN_PHASE("block_inline", an_phase_block_inline(c));

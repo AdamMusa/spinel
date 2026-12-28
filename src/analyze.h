@@ -158,6 +158,7 @@ extern const char *g_park_seeds, *g_park_roots;
 /* --stackless-fibers: the plan (analyze_park.c) codegen reads */
 extern int g_stackless_fibers;
 void an_park_plan(Compiler *c);
+int desugar_park_hoist(Compiler *c);
 int park_fiber_stackless(Compiler *c, int call);
 int park_scope_transformed(Compiler *c, int si);
 int park_block_transformed(Compiler *c, int node);
