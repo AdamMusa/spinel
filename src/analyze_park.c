@@ -1025,6 +1025,38 @@ static void pk_csr(PK *p, int rev, int **off_out, int **adj_out, int **eid_out) 
 
 
 /* The closure of root without the edges `cut` marks: functions and park-capable sites it would transform */
+/* --stackless-fibers' verbose report: the functions from the root to the refused one (on the closure's edges), and from
+   it to a park point (on the edges whose targets park) */
+static void pk_vname(PK *p, int v, char *buf, size_t cap) {
+  int n = v < p->ns ? p->c->scopes[v].def_node : v < p->procs ? p->blk_node[v - p->ns] : -1;
+  char at[200] = "?";
+  if (n >= 0) pk_site(p, n, at, sizeof at);
+  snprintf(buf, cap, "%s (%s)", v < p->ns && p->c->scopes[v].name ? p->c->scopes[v].name : v < p->procs ? "block" : "procs", at);
+}
+static void pk_vpath(PK *p, int from, int to, const unsigned char *cut, const int *off, const int *adj, const int *eid,
+                          const unsigned char *mp, int need_mp) {
+  int nv = p->nv + 1, *prev = sp_xmalloc(sizeof(int) * (size_t)nv), *q = sp_xmalloc(sizeof(int) * (size_t)nv), h = 0, t = 0;
+  for (int i = 0; i < nv; i++) prev[i] = -2;
+  prev[from] = -1; q[t++] = from;
+  int hit = -1;
+  while (h < t && hit < 0) {
+    int v = q[h++];
+    if ((to >= 0 && v == to) || (to < 0 && p->seed[v])) { hit = v; break; }
+    for (int k = off[v]; k < off[v + 1]; k++) {
+      int w = adj[k];
+      if (cut[eid[k]] || prev[w] != -2 || (need_mp && !(mp[w] & 1))) continue;
+      prev[w] = v; q[t++] = w;
+    }
+  }
+  char nb[260];
+  if (hit < 0) fprintf(stderr, "    (no path)\n");
+  else {
+    int chain[64], nc = 0;
+    for (int v = hit; v >= 0 && nc < 64; v = prev[v]) chain[nc++] = v;
+    for (int i = nc - 1; i >= 0; i--) { pk_vname(p, chain[i], nb, sizeof nb); fprintf(stderr, "    %s %s\n", i == nc - 1 ? "  " : "->", nb); }
+  }
+  free(prev); free(q);
+}
 static void pk_closure(PK *p, int root, const unsigned char *cut, const int *off, const int *adj, const int *eid,
                        const int *roff, const int *radj, const int *reid, unsigned char *mp, unsigned char *re, int *q,
                        int *nfn, int *nsites) {
@@ -1681,7 +1713,7 @@ void an_park_plan(Compiler *c) {
     int root = p.roots[r];
     if (root < p.ns) continue;   /* (only a Fiber.new body is a stackless root) */
     pk_closure(&p, root, cut, off, adj, eid, roff, radj, reid, mp, re, q, &nf, &nsites);
-    const char *why = off_why; int why_at = off_at;
+    const char *why = off_why; int why_at = off_at, why_v = -1;
     if (!why && !(mp[root])) why = "never parks";
     /* blockers: as the report judges them */
     for (int i = 0; i < p.nop && !why; i++) {
@@ -1754,7 +1786,11 @@ void an_park_plan(Compiler *c) {
     }
     if (verbose) {
       char lab[512]; pk_label(&p, root, lab, sizeof lab);
-      if (why) { char at[256] = "-"; if (why_at >= 0) pk_site(&p, why_at, at, sizeof at); fprintf(stderr, "stackless: %s stays stackful: %s (%s)\n", lab, why, at); }
+      if (why) { char at[256] = "-"; if (why_at >= 0) pk_site(&p, why_at, at, sizeof at); fprintf(stderr, "stackless: %s stays stackful: %s (%s)\n", lab, why, at);
+        if (why_v >= 0) {
+          fprintf(stderr, "  reached by:\n"); pk_vpath(&p, root, why_v, cut, off, adj, eid, mp, 1);
+          fprintf(stderr, "  parks through:\n"); pk_vpath(&p, why_v, -1, cut, off, adj, eid, mp, 1);
+        } }
       else fprintf(stderr, "stackless: %s is stackless (%d functions, %d sites)\n", lab, nf, nsites);
     }
     if (!why) {
