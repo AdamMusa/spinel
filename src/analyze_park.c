@@ -2654,12 +2654,18 @@ static int pi_closure_refs(const NodeTable *nt, int n, const char **own, int now
   for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); ) if (pi_closure_refs(nt, ch, own, nown, lvl + inner, depth + 1)) return 1;
   return 0;
 }
+static unsigned char g_pi_seen[8192];
+static int pi_parks(Compiler *c, const NodeTable *nt, ANameHash *names, int n, int depth);
 static int pi_rewrite(Compiler *c, NodeTable *nt, ANameHash *names, int st, int i, int s, int call, int wr, int used, int outer, int **nb, int *nnb, int *cnb) {
   const char *nm = nt_str(nt, call, "name");
   int blk = nt_ref(nt, call, "block"), recv = nt_ref(nt, call, "receiver");
   if (!nm || blk < 0 || nt_kind(nt, blk) != NK_BlockNode || recv < 0 || nt_ref(nt, call, "arguments") >= 0) return 0;
+  /* (not the library's own code: its iterators stay what every program's are) */
+  if (nt_int(nt, call, "node_bi", 0)) return 0;
   int body = nt_ref(nt, blk, "body");
   if (body < 0 || nt_kind(nt, body) != NK_StatementsNode || !ph_reaches(nt, body, names, 0)) return 0;
+  memset(g_pi_seen, 0, sizeof g_pi_seen);
+  if (!pi_parks(c, nt, names, body, 0)) return 0;   /* (on the settled types: a block that cannot park stays a block) */
   TyKind rt = infer_type(c, recv);
   int is_map = sp_streq(nm, "map") || sp_streq(nm, "collect"), is_sel = sp_streq(nm, "select") || sp_streq(nm, "filter");
   int is_each = sp_streq(nm, "each"), is_ewi = sp_streq(nm, "each_with_index"), is_times = sp_streq(nm, "times");
@@ -2797,7 +2803,7 @@ static int pi_rewrite(Compiler *c, NodeTable *nt, ANameHash *names, int st, int 
 }
 /* may code n park, on the settled types: a Fiber.yield, a yield where yields may, or a call of a name that may whose
    receiver is the program's object (or not known) -- a builtin's (an Array's <<) does not */
-static unsigned char g_pi_seen[8192];   /* (the methods a pi_parks query has gone into) */
+/* (g_pi_seen: the methods a pi_parks query has gone into) */
 static int pi_parks(Compiler *c, const NodeTable *nt, ANameHash *names, int n, int depth) {
   if (n < 0 || depth > 400) return 0;
   NodeKind k = nt_kind(nt, n);
@@ -2885,6 +2891,9 @@ static int pi_block_target_ok(Compiler *c, NodeTable *nt, ANameHash *names, int 
   /* (a yielding method runs a given Proc by its proc-form clone: the pass's second walk takes a call only where the
      clone came -- a splice of a block-driving one takes no Proc) */
   if (g_pi_mode == 1 && m->yields && comp_scope_pf_clone(c, m) < 0) return 0;
+  /* (nor one that yields from a block of its own, `rel.each { |r| yield r }`: its clone is settled as one no call runs
+     (pf_settle_blk_cell_clones), and the call would have no function to go to) */
+  if (m->yields && pi_yield_in_block(nt, m->body, 0, 0)) return 0;
   return 1;
 }
 static int pi_stmts(Compiler *c, NodeTable *nt, ANameHash *names, int st, int outer) {
@@ -2965,6 +2974,8 @@ int desugar_park_iters(Compiler *c) {
   make_yield_proc_forms(c);
   g_pi_mode = 1;
   for (int i = 0; i < np; i++) changed += pi_walk(c, nt, &names, progs[i], -1, 0);
+  /* (a candidate the rewrite did not reach -- under a statement mode 1 rewrote first -- keeps its literal block) */
+  NT_FOREACH_KIND(nt, NK_CallNode, k2) if (nt_int(nt, k2, "park_pf", 0) == 2) nt_node_set_int(nt, k2, "park_pf", 0);
   free(progs);
   ph_names_cur = sv_names;
   anh_free(&names);

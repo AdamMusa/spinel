@@ -749,7 +749,7 @@ int emit_inline_call_x(Compiler *c, int id, Buf *b, int indent, int as_expr) {
   Scope *m = &c->scopes[mi];
   if (!m->yields) return 0;
   /* (--stackless-fibers: a call whose block may park runs the proc-form clone, a frame a rewind re-enters) */
-  if (nt_int(nt, id, "park_pf", 0)) {
+  if (nt_int(nt, id, "park_pf", 0) == 1) {
     int pf = scope_proc_form_of(c, mi);
     if (pf >= 0 && proc_form_live(c, pf)) return 0;
   }
