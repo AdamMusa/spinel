@@ -2702,10 +2702,19 @@ static int pi_rewrite(Compiler *c, NodeTable *nt, ANameHash *names, int st, int 
   } else if (kind == 2 || kind == 4) {
     head[nh++] = ph_lvar(c, nt, 1, pn[0], cur, call, outer);
   } else {
+    /* (the keys as they were when the walk began, each one passed by once the Hash has dropped it -- a delete or a
+       compact! while the fiber was parked -- as CRuby's cursor passes it by; its value read at its turn) */
     head[nh++] = ph_lvar(c, nt, 1, pn[0], pi_call(c, nt, ph_lvar(c, nt, 0, kn, -1, call, outer), "[]", cur, call), call, outer);
+    head[nh++] = ph_lvar(c, nt, 1, in, pi_call(c, nt, ph_lvar(c, nt, 0, in, -1, call, outer), "+", pi_int(c, nt, 1, call), call), call, outer);
+    int base = nt->count, nx = nt_new_node(nt, "NextNode");
+    if (nx < 0) return 0;
+    comp_stamp_nodes_from(c, base, call);
+    nt_node_set_int(nt, nx, "node_line", nt_int(nt, call, "node_line", 0));
+    nt_node_set_int(nt, nx, "node_file", nt_int(nt, call, "node_file", 0));
+    head[nh++] = ph_guard(c, nt, 1, pi_call(c, nt, ph_lvar(c, nt, 0, an, -1, call, outer), "key?", ph_lvar(c, nt, 0, pn[0], -1, call, outer), call), nx, call);
     head[nh++] = ph_lvar(c, nt, 1, pn[1], pi_call(c, nt, ph_lvar(c, nt, 0, an, -1, call, outer), "[]", ph_lvar(c, nt, 0, pn[0], -1, call, outer), call), call, outer);
   }
-  head[nh++] = ph_lvar(c, nt, 1, in, pi_call(c, nt, ph_lvar(c, nt, 0, in, -1, call, outer), "+", pi_int(c, nt, 1, call), call), call, outer);
+  if (kind != 3) head[nh++] = ph_lvar(c, nt, 1, in, pi_call(c, nt, ph_lvar(c, nt, 0, in, -1, call, outer), "+", pi_int(c, nt, 1, call), call), call, outer);
   nh += pi_resets(c, nt, blk, pn, npn, call, outer, head + nh, 24 - nh);
   for (int k = 0; k < nh; k++) if (head[k] < 0) return 0;
   for (int k = 0; k < np; k++) if (pre[k] < 0) return 0;
@@ -2801,10 +2810,22 @@ static int pi_yield_in_block(const NodeTable *nt, int n, int in_blk, int depth) 
   for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); ) if (pi_yield_in_block(nt, ch, inner, depth + 1)) return 1;
   return 0;
 }
+/* a yield under n, outside the defs it holds (a block's yield is its method's) */
+static int pi_has_yield(const NodeTable *nt, int n, int depth) {
+  if (n < 0 || depth > 400) return 0;
+  NodeKind k = nt_kind(nt, n);
+  if (k == NK_YieldNode) return 1;
+  if (k == NK_DefNode) return 0;
+  int ch;
+  for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); ) if (pi_has_yield(nt, ch, depth + 1)) return 1;
+  return 0;
+}
 static int pi_block_target_ok(Compiler *c, NodeTable *nt, ANameHash *names, int call) {
   if (nt_kind(nt, call) != NK_CallNode || nt_int(nt, call, "node_bi", 0) || nt_int(nt, call, "park_pf", 0) == 1) return 0;
   int bk = nt_ref(nt, call, "block");
   if (bk < 0 || nt_kind(nt, bk) != NK_BlockNode) return 0;
+  /* (a block that yields its method's own block stays a literal: a Proc may not yield) */
+  if (pi_has_yield(nt, nt_ref(nt, bk, "body"), 0)) return 0;
   memset(g_pi_seen, 0, sizeof g_pi_seen);
   if (!pi_parks(c, nt, names, nt_ref(nt, bk, "body"), 0)) return 0;
   const char *nm = nt_str(nt, call, "name");
