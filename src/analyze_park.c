@@ -44,7 +44,7 @@ typedef struct { int site, owner, kind, arg; const char *why; } PkOpaque;
 typedef struct {
   Compiler *c;
   const NodeTable *nt;
-  const int *par;
+  const int *par_unused;   /* (the parent map is read fresh, PK_PAR: a node's edit retires it, and the next read frees it) */
   int *rpar;   /* (the plan's: each node's parent in the tree the program reaches, an orphan's holder never) */
   int ns, nb, procs, hub_base, nnames, nv;
   int *blk_of;              /* [nn] BlockNode/LambdaNode id -> lifted block index, else -1 */
@@ -77,6 +77,7 @@ typedef struct {
   */
   long narrowed, wide;       /* calls whose targets were narrowed by class facts, and left at every method of the name */
 } PK;
+#define PK_PAR(p) (comp_parent_map((p)->c))
 
 static void pk_edge(PK *p, int from, int to, int site) {
   if (p->ne == p->cap) {
@@ -194,7 +195,7 @@ static int pk_block_kind(PK *p, int call, int blk) {
 /* The function a node's code is emitted in: the innermost lifted block
    around it, else its scope */
 static int pk_owner(PK *p, int n) {
-  for (int q = p->par[n], d = 0; q >= 0 && d < 10000; q = p->par[q], d++) {
+  for (int q = PK_PAR(p)[n], d = 0; q >= 0 && d < 10000; q = PK_PAR(p)[q], d++) {
     NodeKind k = nt_kind(p->nt, q);
     if (k == NK_DefNode || k == NK_ClassNode || k == NK_ModuleNode || k == NK_SingletonClassNode) break;
     if (p->blk_of[q] >= 0) return p->ns + p->blk_of[q];
@@ -475,7 +476,7 @@ static int pk_call_targets(PK *p, int n, int *tg, int cap) {
 static int pk_followed(PK *p, int n);
 static int pk_followed(PK *p, int n) {
   const NodeTable *nt = p->nt;
-  int q = p->par[n];
+  int q = PK_PAR(p)[n];
   if (q < 0) return 0;
   NodeKind qk = nt_kind(nt, q);
   if (qk == NK_ParenthesesNode) return 1;   /* (its value is the parentheses', followed there) */
@@ -491,7 +492,7 @@ static int pk_followed(PK *p, int n) {
     while (lit >= 0 && (nt_kind(nt, lit) == NK_AssocNode || nt_kind(nt, lit) == NK_HashNode ||
                         nt_kind(nt, lit) == NK_ArrayNode || nt_kind(nt, lit) == NK_KeywordHashNode)) {
       if (nt_kind(nt, lit) == NK_AssocNode && nt_ref(nt, lit, "key") == n) return 1;   /* (a key) */
-      int up = p->par[lit];
+      int up = PK_PAR(p)[lit];
       if (up < 0) return 0;
       NodeKind uk = nt_kind(nt, up);
       if (uk == NK_ArrayNode || uk == NK_HashNode || uk == NK_AssocNode || uk == NK_KeywordHashNode) { lit = up; continue; }
@@ -501,7 +502,7 @@ static int pk_followed(PK *p, int n) {
   }
   if (qk == NK_CallNode && nt_ref(nt, q, "receiver") == n) return 1;   /* a method of the proc's own: call, arity */
   if (qk == NK_ArgumentsNode || qk == NK_BlockArgumentNode) {
-    int call = qk == NK_ArgumentsNode ? p->par[q] : p->par[q];
+    int call = qk == NK_ArgumentsNode ? PK_PAR(p)[q] : PK_PAR(p)[q];
     if (call < 0 || nt_kind(nt, call) != NK_CallNode) return 0;
     /* stored into a tracked container */
     if (qk == NK_ArgumentsNode && pk_container_write(nt_str(nt, call, "name")) && pk_src(p, nt_ref(nt, call, "receiver")).kind == SRC_VAR)
@@ -530,10 +531,10 @@ static int pk_followed(PK *p, int n) {
   /* a truth test: `if blk || x`, `blk && x` as a condition */
   if (qk == NK_OrNode || qk == NK_AndNode) {
     int top = q;
-    while (p->par[top] >= 0 && (nt_kind(nt, p->par[top]) == NK_OrNode || nt_kind(nt, p->par[top]) == NK_AndNode ||
-                                nt_kind(nt, p->par[top]) == NK_ParenthesesNode))
-      top = p->par[top];
-    int up = p->par[top];
+    while (PK_PAR(p)[top] >= 0 && (nt_kind(nt, PK_PAR(p)[top]) == NK_OrNode || nt_kind(nt, PK_PAR(p)[top]) == NK_AndNode ||
+                                nt_kind(nt, PK_PAR(p)[top]) == NK_ParenthesesNode))
+      top = PK_PAR(p)[top];
+    int up = PK_PAR(p)[top];
     if (up < 0) return 0;
     NodeKind uk = nt_kind(nt, up);
     if ((uk == NK_IfNode || uk == NK_UnlessNode || uk == NK_WhileNode || uk == NK_UntilNode) && nt_ref(nt, up, "predicate") == top) return 1;
@@ -585,10 +586,10 @@ static void pk_procflow(PK *p) {
       /* a literal container stored in a tracked place: its elements are the place's elements */
       if (k == NK_ArrayNode || k == NK_HashNode || k == NK_KeywordHashNode) {
         int top = n;
-        while (p->par[top] >= 0 && (nt_kind(nt, p->par[top]) == NK_ArrayNode || nt_kind(nt, p->par[top]) == NK_HashNode ||
-                                    nt_kind(nt, p->par[top]) == NK_AssocNode || nt_kind(nt, p->par[top]) == NK_KeywordHashNode))
-          top = p->par[top];
-        int w = p->par[top], target = -1;
+        while (PK_PAR(p)[top] >= 0 && (nt_kind(nt, PK_PAR(p)[top]) == NK_ArrayNode || nt_kind(nt, PK_PAR(p)[top]) == NK_HashNode ||
+                                    nt_kind(nt, PK_PAR(p)[top]) == NK_AssocNode || nt_kind(nt, PK_PAR(p)[top]) == NK_KeywordHashNode))
+          top = PK_PAR(p)[top];
+        int w = PK_PAR(p)[top], target = -1;
         if (w >= 0 && nt_ref(nt, w, "value") == top) {
           NodeKind wk = nt_kind(nt, w);
           const char *wn = nt_str(nt, w, "name");
@@ -665,7 +666,7 @@ static void pk_procflow(PK *p) {
         PkSrc s = pk_src(p, n);
         if ((s.kind == SRC_VAR && p->vn[s.v] > 0) || s.kind == SRC_BLOCK) if (!pk_followed(p, n)) {
           if (getenv("SPINEL_PARK_DEBUG") && round == 0) {
-            int q2 = p->par[n];
+            int q2 = PK_PAR(p)[n];
             fprintf(stderr, "park-escape: line %d kind %d parent kind %d (%s)\n", (int)nt_int(nt, n, "node_line", 0), (int)k,
                     q2 >= 0 ? (int)nt_kind(nt, q2) : -1, nt_file_path(nt, (int)nt_int(nt, n, "node_file", 0)) ? nt_file_path(nt, (int)nt_int(nt, n, "node_file", 0)) : "?");
           }
@@ -736,7 +737,7 @@ static void pk_build(PK *p) {
     int kind = PK_NONE, call = -1;
     if (k == NK_LambdaNode) kind = PK_PROC;
     else if (k == NK_BlockNode) {
-      call = p->par[n];
+      call = PK_PAR(p)[n];
       if (call < 0 || !(nt_kind(nt, call) == NK_CallNode || nt_is_super_kind(nt_kind(nt, call))) ||
           nt_ref(nt, call, "block") != n)
         continue;
@@ -1107,8 +1108,7 @@ void an_park_facts(Compiler *c) {
   memset(&p, 0, sizeof p);
   p.c = c;
   p.nt = c->nt;
-  p.par = comp_parent_map(c);
-  p.ns = c->nscopes;
+    p.ns = c->nscopes;
   pk_build(&p);
   FILE *out = stderr;
   int *roff, *radj, *reid, *off, *adj, *eid;
@@ -1396,6 +1396,19 @@ void an_park_facts(Compiler *c) {
    each call in them that may park is a site, labelled at the statement that re-issues it on a rewind. Any other
    body stays a fiber with a stack. */
 int g_stackless_fibers = 0;
+/* --stackless-fibers applies to a program with a root of its own: a Fiber.new in its code (not the library's), or a
+   method --park-root names. Any other program is compiled as without the flag, its library's fibers kept as they are. */
+int park_program_has_roots(Compiler *c) {
+  if (g_park_roots && *g_park_roots) return 1;
+  const NodeTable *nt = c->nt;
+  NT_FOREACH_KIND(nt, NK_CallNode, n) {
+    const char *nm = nt_str(nt, n, "name");
+    if (!nm || !sp_streq(nm, "new") || nt_int(nt, n, "node_bi", 0)) continue;
+    const char *rc = pk_const_name(nt, nt_ref(nt, n, "receiver"));
+    if (rc && sp_streq(rc, "Fiber")) return 1;
+  }
+  return 0;
+}
 static unsigned char *pl_fiber_ok;   /* [nn] Fiber.new call nodes that are stackless */
 static unsigned char *pl_xform;      /* [ns] method scopes transformed */
 static unsigned char *pl_xform_blk;  /* [nn] lifted block and lambda nodes whose proc bodies are transformed */
@@ -1591,7 +1604,7 @@ void an_park_plan(Compiler *c) {
   if (!g_stackless_fibers) return;
   PK p;
   memset(&p, 0, sizeof p);
-  p.c = c; p.nt = c->nt; p.par = comp_parent_map(c); p.ns = c->nscopes;
+  p.c = c; p.nt = c->nt; p.ns = c->nscopes;
   /* (a tree parent map for the sites' statements: nt_parents answers the highest holder, which can be a node an
      edit left holding a child it no longer stands in the tree for -- a tail `return x` made x) */
   {
@@ -1611,7 +1624,7 @@ void an_park_plan(Compiler *c) {
       }
     }
     /* (a node no program reaches keeps the table's parent) */
-    for (int i = 0; i < nnr; i++) if (!seen[i]) p.rpar[i] = p.par[i];
+    for (int i = 0; i < nnr; i++) if (!seen[i]) p.rpar[i] = PK_PAR(&p)[i];
     free(stk); free(seen);
   }
   pk_build(&p);
@@ -1691,16 +1704,17 @@ void an_park_plan(Compiler *c) {
         int lam_ret = 0;
         if (nt_kind(p.nt, bn0) == NK_LambdaNode)
           for (int m2 = bn0 + 1; m2 < nn && !lam_ret; m2++) {
-            int x2 = m2; while (x2 >= 0 && x2 != bn0) x2 = p.par[x2];
+            int x2 = m2; while (x2 >= 0 && x2 != bn0) x2 = PK_PAR(&p)[x2];
             if (x2 == bn0 && nt_kind(p.nt, m2) == NK_ReturnNode) lam_ret = 1;
           }
         if (p.blk_kind[v - p.ns] != PK_PROC || lam_ret) { why = "a block run another way, or a lambda with a return"; why_at = bn0; break; }
       }
       if (v < p.ns) {
         const Scope *m = &c->scopes[v];
-        /* a run-time version entry only picks the version the cells name, calls it and returns what it answers:
-           an unwind passes through it, and a rewind re-issues it into the same version (not transformed) */
-        if (m->entry != ENTRY_NONE) continue;
+        /* a run-time version entry picks the version the cells name when it is called: a rewind re-issues the call,
+           and a redefinition made while the fiber was parked would send it to a version that kept no record (CRuby
+           goes on in the old one) */
+        if (m->entry != ENTRY_NONE) { why = "a method redefined at run time (a version entry)"; why_at = m->def_node; break; }
         const char *mw = m->env_host ? "a define_method body (an env)" : m->is_proc_form && !pl_pf_ok(c, v) ? "a proc form" :
                          m->is_lowered_yield ? "a lowered yield" : m->entry != ENTRY_NONE ? "a run-time version entry" :
                          m->is_ext_entry ? "an external entry" : scope_creates_returning_proc(c, v) ? "a method with a proc-return frame" : NULL;

@@ -167,6 +167,7 @@ int park_block_transformed(Compiler *c, int node);
 int park_site_index(Compiler *c, int node);
 int park_stmt_label(Compiler *c, int node);
 int park_site_regions(Compiler *c, int site, const int **out);
+int park_program_has_roots(Compiler *c);
 int park_is_region(Compiler *c, int node);
 int park_region_of_body(Compiler *c, int node);
 int park_region_dispatch(Compiler *c, int b, int *ks, int *nexts, int cap);
