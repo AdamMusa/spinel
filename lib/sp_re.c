@@ -169,6 +169,8 @@ static inline void sp_re_switch_keep(const char **slot, const char *val) {
    string of a match (sp_re_set_captures), and every clear takes all of them
    together, so with no subject there is no string to keep. */
 static int sp_re_switch_held(void) { return sp_re_last_str != NULL; }
+/* (for a stackless fiber's switch, lib/sp_fiber.c) */
+int sp_re_regs_held(void) { return sp_re_switch_held(); }
 /* CRuby's $~ (and the $1..$9 / $` / $' derived from it) is a FRAME-local, so
    a match inside a method leaves the caller's registers alone once the method
    returns. The registers here are per-worker globals, so a method that matches

@@ -252,6 +252,15 @@ void sp_re_slot_free(void *p);
 void sp_re_slot_save(void *p);
 void sp_re_slot_load(const void *p);
 void sp_re_slot_mark(const void *p);
+int sp_re_regs_held(void);
+#ifndef SP_TLS_GROUP
+extern SP_TLS void *sp_inflight_cause;
+extern SP_TLS int sp_rescue_sp;
+#endif
+extern SP_TLS int sp_rescue_floor;
+#ifndef SP_TLS_GROUP
+extern SP_TLS int sp_at_exit_inherited;
+#endif
 static void sp_fiber_re_switch(sp_Fiber*from,sp_Fiber*to,int enter);
 void sp_exc_ctx_mark(void *p);
 void sp_exc_arm(jmp_buf b);
@@ -1218,7 +1227,8 @@ static int sp_sl_scan_put(void (*body)(sp_Fiber *), void (*scan)(void *)) {
   }
   return 0;
 }
-static void sp_Fiber_scan(void*p){sp_Fiber*f=(sp_Fiber*)p;if(f->stackless){/* (only the slim part is there: its captures, resumer and frames) */if(f->sl_capin&SP_SL_CAPS_IN){void(*in)(void*)=NULL;if(f->sl_capin&SP_SL_SCAN_IN)memcpy(&in,(char*)f+SP_FIBER_CAP_AT,sizeof in);else in=sp_sl_scan_of(f->body);if(in)in(sp_sfiber_caps(f));}if(f->resumer)sp_gc_mark(f->resumer);if(f->sl_frames&&f->sl_len)sp_rw_mark_span((const unsigned char*)f->sl_frames,f->sl_len);return;}if(f->user_data)sp_gc_mark(f->user_data);if(f->storage)sp_gc_mark(f->storage);if(f->attrs)sp_gc_mark(f->attrs);if(f->tls)sp_gc_mark(f->tls);if(f->consumer)sp_gc_mark(f->consumer);if(f->return_to)sp_gc_mark(f->return_to);if(f->re_owner)sp_gc_mark(f->re_owner);sp_re_slot_mark(f->re_slot);
+static void sp_sl_re_mark(sp_Fiber *f);
+static void sp_Fiber_scan(void*p){sp_Fiber*f=(sp_Fiber*)p;if(f->stackless){/* (only the slim part is there: its captures, resumer and frames) */if(f->sl_capin&SP_SL_CAPS_IN){void(*in)(void*)=NULL;if(f->sl_capin&SP_SL_SCAN_IN)memcpy(&in,(char*)f+SP_FIBER_CAP_AT,sizeof in);else in=sp_sl_scan_of(f->body);if(in)in(sp_sfiber_caps(f));}if(f->resumer)sp_gc_mark(f->resumer);sp_sl_re_mark(f);if(f->sl_frames&&f->sl_len)sp_rw_mark_span((const unsigned char*)f->sl_frames,f->sl_len);return;}if(f->user_data)sp_gc_mark(f->user_data);if(f->storage)sp_gc_mark(f->storage);if(f->attrs)sp_gc_mark(f->attrs);if(f->tls)sp_gc_mark(f->tls);if(f->consumer)sp_gc_mark(f->consumer);if(f->return_to)sp_gc_mark(f->return_to);if(f->re_owner)sp_gc_mark(f->re_owner);sp_re_slot_mark(f->re_slot);
   /* a reachable suspended fiber keeps what its stack holds (its published
      roots); the running one's roots are live, a dead one's are gone */
   if(f!=sp_fiber_collecting&&f!=sp_fiber_current&&f->state!=3)sp_fiber_mark_roots(f);}
@@ -1900,7 +1910,8 @@ static void sp_sfiber_frames_free(sp_Fiber *f) {
   if (!(f->sl_capin & SP_SL_FRAMES_IN)) free(f->sl_frames);
   f->sl_frames = NULL; f->sl_cap = 0; f->sl_capin &= (unsigned char)~SP_SL_FRAMES_IN;
 }
-static void sp_Fiber_sl_fin(void *p) { sp_sfiber_frames_free((sp_Fiber *)p); }
+static void sp_sl_re_drop(sp_Fiber *f);
+static void sp_Fiber_sl_fin(void *p) { sp_sfiber_frames_free((sp_Fiber *)p); sp_sl_re_drop((sp_Fiber *)p); }
 /* the first frames buffer a fiber of this body gets in its own allocation: what its body's fibers parked with last */
 static unsigned sp_rw_hint_for(void (*body)(sp_Fiber *)) {
   unsigned h = (unsigned)(((uintptr_t)body >> 4) & 31u);
@@ -1967,7 +1978,8 @@ static sp_RbVal sp_sfiber_yield(sp_Fiber *f, sp_RbVal val) {
   return sp_box_nil();
 }
 /* a stackless resume in progress (sp_sl_top's list): what a landing that jumps over it puts back */
-typedef struct { sp_sl_rec h; sp_Fiber *f, *prev_sf, *prev_owner; } sp_sl_resume;
+typedef struct { sp_sl_rec h; sp_Fiber *f, *prev_sf, *prev_owner, *res; int re_sw, floor, hooked; void *icause; } sp_sl_resume;
+static void sp_sl_re_leave(sp_Fiber *f, sp_Fiber *res, int swapped, int parked);
 static void sp_sfiber_land(int landing) {
   /* an exception (or an unwind) out of these bodies lands below them: their fibers are dead, the resumer has it */
   while (sp_sl_top && sp_sl_top->depth > landing) {
@@ -1976,9 +1988,96 @@ static void sp_sfiber_land(int landing) {
     sp_sfiber_cur = r->prev_sf; sp_sfiber_owner = r->prev_owner;
     f->resumer = NULL; f->state = 3; f->sl_len = 0;
     sp_sfiber_frames_free(f);
+    sp_sl_re_leave(f, r->res, r->re_sw, 0);
+    sp_rescue_floor = r->floor; sp_inflight_cause = r->icause; sp_at_exit_inherited = r->hooked;
     sp_rw = SP_RW_NORMAL;
     sp_sl_top = r->h.prev;
   }
+}
+/* A stackless fiber's own `$~`: kept in this table (its slim record has no field for it), only for a fiber that
+   leaves a match in the registers at a park. A resume swaps the registers -- the resumer's into its slot, the fiber's
+   back -- only while some fiber has one or the registers hold a match: a program that matches in no fiber passes a
+   test and a count. */
+typedef struct { sp_Fiber *f; void *slot; } sp_sl_re_ent;
+static sp_sl_re_ent *sp_sl_re_tab; static long sp_sl_re_cap, sp_sl_re_used;
+static volatile long sp_sl_re_n;   /* (live entries) */
+static int sp_sl_re_mu;   /* (a spin lock: the table is touched only where a fiber matches) */
+static void sp_sl_re_lock(void) { while (__atomic_exchange_n(&sp_sl_re_mu, 1, __ATOMIC_ACQUIRE)) { } }
+static void sp_sl_re_unlock(void) { __atomic_store_n(&sp_sl_re_mu, 0, __ATOMIC_RELEASE); }
+#define SP_SL_RE_TOMB ((sp_Fiber *)1)
+static long sp_sl_re_find(sp_Fiber *f) {
+  if (!sp_sl_re_cap) return -1;
+  unsigned long h = ((uintptr_t)f >> 4) * 2654435761u;
+  for (long n = 0; n < sp_sl_re_cap; n++) {
+    long i = (long)((h + (unsigned long)n) & (unsigned long)(sp_sl_re_cap - 1));
+    if (sp_sl_re_tab[i].f == f) return i;
+    if (!sp_sl_re_tab[i].f) return -1;
+  }
+  return -1;
+}
+static void sp_sl_re_put(sp_Fiber *f, void *slot) {
+  if ((sp_sl_re_used + 1) * 2 > sp_sl_re_cap) {
+    long oc = sp_sl_re_cap, nc = oc ? oc * 2 : 64;
+    sp_sl_re_ent *ot = sp_sl_re_tab, *nt = (sp_sl_re_ent *)calloc((size_t)nc, sizeof *nt);
+    if (!nt) sp_oom_die();
+    sp_sl_re_tab = nt; sp_sl_re_cap = nc; sp_sl_re_used = 0;
+    for (long i = 0; i < oc; i++) if (ot[i].f && ot[i].f != SP_SL_RE_TOMB) sp_sl_re_put(ot[i].f, ot[i].slot);
+    free(ot);
+  }
+  unsigned long h = ((uintptr_t)f >> 4) * 2654435761u;
+  for (long n = 0;; n++) {
+    long i = (long)((h + (unsigned long)n) & (unsigned long)(sp_sl_re_cap - 1));
+    if (!sp_sl_re_tab[i].f || sp_sl_re_tab[i].f == SP_SL_RE_TOMB) {
+      if (!sp_sl_re_tab[i].f) sp_sl_re_used++;
+      sp_sl_re_tab[i].f = f; sp_sl_re_tab[i].slot = slot; return;
+    }
+  }
+}
+/* f's slot (a stackless fiber's from the table, another's own, as sp_fiber_re_switch keeps it); create: make one */
+static void *sp_sl_re_slot(sp_Fiber *f, int create) {
+  if (!f->stackless) {
+    sp_Fiber *e = sp_fiber_re_eff(f);
+    if (!e->re_slot && create) { sp_gc_wb((void *)e); e->re_slot = sp_re_slot_new(); }
+    return e->re_slot;
+  }
+  void *slot = NULL;
+  sp_sl_re_lock();
+  long i = sp_sl_re_find(f);
+  if (i >= 0) slot = sp_sl_re_tab[i].slot;
+  else if (create) { slot = sp_re_slot_new(); sp_sl_re_put(f, slot); sp_sl_re_n++; }
+  sp_sl_re_unlock();
+  return slot;
+}
+static void sp_sl_re_drop(sp_Fiber *f) {
+  if (!sp_sl_re_n) return;
+  void *slot = NULL;
+  sp_sl_re_lock();
+  long i = sp_sl_re_find(f);
+  if (i >= 0) { slot = sp_sl_re_tab[i].slot; sp_sl_re_tab[i].f = SP_SL_RE_TOMB; sp_sl_re_tab[i].slot = NULL; sp_sl_re_n--; }
+  sp_sl_re_unlock();
+  if (slot) sp_re_slot_free(slot);
+}
+static void sp_sl_re_mark(sp_Fiber *f) {
+  if (!sp_sl_re_n) return;
+  sp_sl_re_lock();
+  long i = sp_sl_re_find(f);
+  void *slot = i >= 0 ? sp_sl_re_tab[i].slot : NULL;
+  sp_sl_re_unlock();
+  if (slot) sp_re_slot_mark(slot);
+}
+/* into the fiber: the resumer's registers kept, the fiber's put back (whether it swapped) */
+static int sp_sl_re_enter(sp_Fiber *f, sp_Fiber *res) {
+  if (!sp_sl_re_n && !sp_re_regs_held()) return 0;
+  sp_re_slot_save(sp_sl_re_slot(res, 1));
+  sp_re_slot_load(sp_sl_re_slot(f, 0));
+  return 1;
+}
+/* out of it (parked: keep its registers; ended: drop them), the resumer's back -- or none, where the entry kept none */
+static void sp_sl_re_leave(sp_Fiber *f, sp_Fiber *res, int swapped, int parked) {
+  if (!swapped && !sp_re_regs_held()) return;
+  if (parked) { void *s = sp_sl_re_slot(f, sp_re_regs_held()); if (s) sp_re_slot_save(s); }
+  else sp_sl_re_drop(f);
+  sp_re_slot_load(swapped ? sp_sl_re_slot(res, 0) : NULL);
 }
 static sp_RbVal sp_sfiber_resume(sp_Fiber *f, sp_RbVal val) {
   SP_GC_ROOT_RBVAL(val); SP_GC_ROOT(f);
@@ -1994,11 +2093,18 @@ static sp_RbVal sp_sfiber_resume(sp_Fiber *f, sp_RbVal val) {
      (sp_sfiber_land, by the record's depth) */
   sp_sl_resume rec;
   rec.h.prev = sp_sl_top; rec.h.depth = sp_exc_top; rec.f = f; rec.prev_sf = prev_sf; rec.prev_owner = prev_owner;
+  rec.res = f->resumer; rec.re_sw = sp_sl_re_enter(f, f->resumer);
+  /* (the exceptions the resumer handles are not the fiber's: hidden under a floor, its in-flight cause put aside) */
+  void *icause = sp_inflight_cause; SP_GC_ROOT(icause);   /* (held here while the fiber runs) */
+  rec.floor = sp_rescue_floor; rec.icause = icause; rec.hooked = sp_at_exit_inherited;
+  sp_rescue_floor = sp_rescue_sp; sp_inflight_cause = NULL; sp_at_exit_inherited = 0;
   sp_sl_top = &rec.h;
   if (!fresh) sp_rw = SP_RW_REWIND;
   f->body(f);
   sp_sl_top = rec.h.prev;
   sp_sfiber_cur = prev_sf; sp_sfiber_owner = prev_owner; f->resumer = NULL;
+  sp_sl_re_leave(f, rec.res, rec.re_sw, sp_rw == SP_RW_UNWIND);
+  sp_rescue_floor = rec.floor; sp_inflight_cause = rec.icause; sp_at_exit_inherited = rec.hooked;
   if (sp_rw == SP_RW_UNWIND) {
     /* parked: its records are in its buffer already (trimmed to them at the first park: its later parks are
        mostly as deep) */

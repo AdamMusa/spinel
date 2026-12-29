@@ -1957,6 +1957,7 @@ SP_TLS void *sp_exc_handling[SP_EXC_STACK_MAX];
    that runs during the hook starts without it. */
 SP_TLS int sp_at_exit_inherited = 0;
 SP_TLS int sp_rescue_sp = 0;
+SP_TLS int sp_rescue_floor = 0;
 SP_TLS int sp_rescue_mark[SP_EXC_STACK_MAX];
 SP_TLS int sp_poly_recur_mark[SP_EXC_STACK_MAX];
 SP_TLS void *sp_re_frame_top = NULL;

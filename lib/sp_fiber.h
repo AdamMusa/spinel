@@ -198,7 +198,8 @@ size_t sp_fiber_stackless_bytes(sp_Fiber *f);
 /* Public Fiber API (called from the generated TU). */
 sp_Fiber *sp_Fiber_new(void (*body)(sp_Fiber *));
 /* The running Fiber's uid, 0 where none is running */
-static inline unsigned long long sp_fiber_current_uid(void) { return sp_fiber_current ? sp_fiber_current->uid : 0; }
+/* (the Fiber Ruby code runs in: a stackless one included, which owns a Mutex it locks as a stackful one does) */
+static inline unsigned long long sp_fiber_current_uid(void) { sp_Fiber *f = sp_fiber_running(); return f ? f->uid : 0; }
 sp_RbVal sp_Fiber_resume(sp_Fiber *f, sp_RbVal val);
 sp_RbVal sp_Fiber_yield(sp_RbVal val);
 void sp_thread_slots_publish(sp_Fiber *f);   /* lib/sp_sched.c */

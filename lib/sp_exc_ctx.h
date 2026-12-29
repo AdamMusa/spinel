@@ -210,7 +210,10 @@ static inline void sp_poly_recur_unwind(void) {
   /* and the methods' $~ frames it jumps over (sp_re_frames_unwind) */
   if (sp_re_frame_top && sp_exc_top > 0) sp_re_unwind_hook(0, sp_exc_top - 1);
 }
-#define sp_cur_handled() (sp_rescue_sp > 0 ? sp_exc_handling[sp_rescue_sp-1] : NULL)
+/* (a stackless fiber runs on its resumer's handler stack: what the resumer handles below sp_rescue_floor is not the
+   fiber's $!, sp_sfiber_resume) */
+extern SP_TLS int sp_rescue_floor;
+#define sp_cur_handled() (sp_rescue_sp > sp_rescue_floor ? sp_exc_handling[sp_rescue_sp-1] : NULL)
 /* Pushes the frame of a protected region, right ahead of its setjmp: the depth
    check, the marks its landing goes back to, and no exception yet. Compiled
    once in the archive (lib/sp_exc.c); it also reads the volatile depth once,
