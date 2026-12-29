@@ -1,0 +1,11 @@
+:looking
+20
+:g
+"g:stop"
+:h
+"h:done:go"
+:inner
+"early inner:stop"
+:inner
+:inner
+["nested inner:done:x", "early inner:done:y"]

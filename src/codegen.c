@@ -11841,7 +11841,10 @@ static void emit_method(Compiler *c, Scope *s, Buf *b, int loop_callee) {
   if (sig_polls() && poll_scope_on_cycle(c, (int)(s - c->scopes)) && !poll_pure_method(c, (int)(s - c->scopes)))
     buf_printf(b, "    %s;\n", sig_poll_stmt());
   int rw = g_stackless_fibers && park_scope_transformed(c, (int)(s - c->scopes));
-  if (rw) rw_begin(b, mc_method(c, s), b->p + sig_off, sig_end - sig_off, gc_save_off, 1);
+  /* (a method with a proc-return frame starts its rewind after the frame's home is pushed and armed: a rewind
+     re-enters through the push, so the home a proc's return lands in is this entry's) */
+  int rw_late = rw && scope_creates_returning_proc(c, si);
+  if (rw && !rw_late) rw_begin(b, mc_method(c, s), b->p + sig_off, sig_end - sig_off, gc_save_off, 1);
   EnsureCtx *handlers = enter_function_handlers();
   g_cg.self.emitting_class_id = s->class_id;
   /* A proc form holds its block as a real parameter and lowers `yield` to a
@@ -11909,6 +11912,7 @@ static void emit_method(Compiler *c, Scope *s, Buf *b, int loop_callee) {
       buf_puts(b, "; }\n");
     }
     buf_puts(b, "    {\n");
+    if (rw_late) rw_begin(b, mc_method(c, s), b->p + sig_off, sig_end - sig_off, gc_save_off, 1);
     g_cg.fn.method_pr_label = "_pr_done"; g_cg.fn.method_pr_var = is_void ? NULL : "_prret";
     g_cg.fn.method_pr_exc_depth = 0;   /* _pr_done sits outside every begin frame */
     g_cg.fn.method_pr_ensure_depth = 0;
@@ -11944,8 +11948,10 @@ static void emit_method(Compiler *c, Scope *s, Buf *b, int loop_callee) {
   }
   if (rw) {
     char ret[512];
-    if (is_void) snprintf(ret, sizeof ret, "return;");
-    else snprintf(ret, sizeof ret, "return %s;", method_ret_zero(c, s));
+    /* (a park leaves through the spill: the frame's home is popped, as _pr_done pops it) */
+    const char *pop = pr_frame ? "sp_proc_ret_head = _h.prev; " : "";
+    if (is_void) snprintf(ret, sizeof ret, "%sreturn;", pop);
+    else snprintf(ret, sizeof ret, "%sreturn %s;", pop, method_ret_zero(c, s));
     rw_end(c, b, ret, s->def_node);
   }
   cg_frame_leave(&sv_cg);

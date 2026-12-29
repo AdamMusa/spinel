@@ -1749,8 +1749,8 @@ void an_park_plan(Compiler *c) {
         if (m->entry != ENTRY_NONE) { why = "a method redefined at run time (a version entry)"; why_at = m->def_node; break; }
         const char *mw = m->env_host ? "a define_method body (an env)" : m->is_proc_form && !pl_pf_ok(c, v) ? "a proc form" :
                          m->is_lowered_yield ? "a lowered yield" : m->entry != ENTRY_NONE ? "a run-time version entry" :
-                         m->is_ext_entry ? "an external entry" : scope_creates_returning_proc(c, v) ? "a method with a proc-return frame" : NULL;
-        if (mw) { static char wb[160]; snprintf(wb, sizeof wb, "a method the transform does not handle yet: %s", mw); why = wb; why_at = m->def_node; break; }
+                         m->is_ext_entry ? "an external entry" : NULL;
+        if (mw) { static char wb[160]; snprintf(wb, sizeof wb, "a method the transform does not handle yet: %s", mw); why = wb; why_at = m->def_node; why_v = v; break; }
       }
       cand[v] = 1;
     }
