@@ -314,6 +314,10 @@ RT_CFLAGS += -I$(SPINEL)/lib/win32 -D_FILE_OFFSET_BITS=64 -DWIN32_LEAN_AND_MEAN 
 RT_LIBS += -static -L$(SPINEL)/lib/win32 -lwinpthread -lws2_32 -lbcrypt -lgdi32 -lcrypt32 -Wl,--stack,8388608
 ifeq ($(FFI),1)
 FFI_LIBS = -lffi -ldl -Wl,--export-all-symbols
+# and an import library of the binary, which the DLL of a program's
+# ffi_sources links against: a DLL cannot leave a name for the loader to
+# find in the program, as a shared object can (src/ffi.c)
+FX_IMPLIB = -Wl,--out-implib,$(BUILD)/libfluxpinel.a
 endif
 endif
 # The prism of the binary: the whole library, made here from the source
@@ -612,7 +616,7 @@ $(BUILD)/fluxpinel: src/*.c src/*.h $(BUILD)/bop_gen_out.c $(BUILD)/off.flags $(
                     $(BUILD)/gem_dirs.h $(NATIVE_FLAGS) VERSION $(BUILD)/int_overflow $(BUILD)/embed_mode $(EMBED_INC) \
                     $(BUILD)/prefix_mode $(BUILD)/spinel_path $(BUILD)/static_mode $(FX_STATIC_ARCHIVES) $(PRISM_LIB)
 	$(CC) $(CFLAGS) $(FX_STATIC_CFLAGS) $$(cat $(BUILD)/off.flags) -o $@ src/main.c \
-	  $(if $(NATIVE_FLAGS),$$($(FX_STATIC_SED) $(NATIVE_FLAGS))) $(FX_LINK_LIBS) $(FX_STATIC_LDFLAGS)
+	  $(if $(NATIVE_FLAGS),$$($(FX_STATIC_SED) $(NATIVE_FLAGS))) $(FX_LINK_LIBS) $(FX_STATIC_LDFLAGS) $(FX_IMPLIB)
 	$(if $(DIST_MARK),cp .fluxpinel-dist,git -C $(SPINEL) rev-parse HEAD >) $(BUILD)/spinel.rev
 
 # A missing GC root passes the plain run and fails the stress run: the

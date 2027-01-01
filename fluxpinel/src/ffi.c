@@ -53,6 +53,7 @@
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#include <windows.h> /* GetModuleFileNameA: where the import library is */
 #endif
 
 typedef enum {
@@ -298,10 +299,12 @@ static void fx_ffi_open(const char *lib) {
      NotImplementedError, and the message tells why.
    - On Windows the object is a DLL, which LoadLibrary opens (through
      dlopen of lib/win32 of spinel). A DLL leaves no symbol undefined, so
-     it reaches sp_ffi_bin_len through a function of the binary whose
-     address Fluxpinel stores in the DLL once it is open
-     (fx_ffi_bin_len_at), and a fragment cannot call a function of the
-     runtime. The compiler runs with no shell (fx_ffi_spawn_words). */
+     it reaches sp_ffi_bin_len (thread-local, which no import library
+     carries) through a function of the binary whose address Fluxpinel
+     stores in the DLL once it is open (fx_ffi_bin_len_at), and it links
+     against the binary's import library for the functions of the runtime
+     that a fragment calls. The compiler runs with no shell
+     (fx_ffi_spawn_words). */
 typedef struct FxFfiSource {
   char *mod;
   char *src;
@@ -617,8 +620,29 @@ static int fx_ffi_sources_build(void) {
   fx_buf_add(&flags, " -Werror=implicit-function-declaration");
 #ifdef _WIN32
   /* a DLL that exports each of its functions, also when a fragment marks
-     one __declspec(dllexport) */
+     one __declspec(dllexport); what it calls of the runtime (the POSIX
+     layer of lib/win32 among it: sockets, poll, mmap, signals) is the
+     binary's own, through its import library beside it (the Makefile's
+     FX_IMPLIB) -- a second copy linked into the DLL would keep tables of
+     its own (descriptors, signal handlers) */
   fx_buf_add(&flags, " -shared -Wl,--export-all-symbols");
+  {
+    char exe[MAX_PATH];
+    DWORD n = GetModuleFileNameA(NULL, exe, sizeof exe);
+    if (n > 0 && n < sizeof exe) {
+      for (char *q = exe; *q; q++) if (*q == '\\') *q = '/';
+      char *slash = strrchr(exe, '/');
+      if (slash) {
+        *slash = 0;
+        const char *imp = sp_sprintf("%s/libfluxpinel.a", exe);
+        if (access(imp, R_OK)) imp = sp_sprintf("%s/../fluxpinel/build/libfluxpinel.a", exe);
+        if (!access(imp, R_OK)) {
+          fx_buf_add(&flags, " ");
+          fx_buf_add_quoted(&flags, imp);
+        }
+      }
+    }
+  }
 #else
   /* PIC and a TLS model that a loaded object may use */
   fx_buf_add(&flags, " -fPIC -shared -ftls-model=global-dynamic");

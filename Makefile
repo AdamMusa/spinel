@@ -1351,6 +1351,7 @@ fluxpinel: all
 	+$(MAKE) -C fluxpinel all SPINEL=$(CURDIR)
 ifeq ($(OS),Windows_NT)
 	cp -f fluxpinel/build/fluxpinel.exe bin/fluxpinel.exe
+	cp -f fluxpinel/build/libfluxpinel.a bin/libfluxpinel.a
 else
 	ln -sf ../fluxpinel/build/fluxpinel bin/fluxpinel
 endif
