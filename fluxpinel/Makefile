@@ -309,7 +309,9 @@ ifeq ($(OS),Windows_NT)
 CC = gcc
 RT_CFLAGS += -I$(SPINEL)/lib/win32 -D_FILE_OFFSET_BITS=64 -DWIN32_LEAN_AND_MEAN \
              -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -mcmodel=small
-RT_LIBS += -static -L$(SPINEL)/lib/win32 -lwinpthread -lws2_32 -lbcrypt -lcrypt32 -Wl,--stack,8388608
+# libcrypto.a calls into GDI too (lib/win32/overlay of the openssl
+# package), which MinGW's gcc links only with -mwindows
+RT_LIBS += -static -L$(SPINEL)/lib/win32 -lwinpthread -lws2_32 -lbcrypt -lgdi32 -lcrypt32 -Wl,--stack,8388608
 ifeq ($(FFI),1)
 FFI_LIBS = -lffi -ldl -Wl,--export-all-symbols
 endif
