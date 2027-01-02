@@ -443,8 +443,9 @@ static int fx_kit_root_at(const char *v, const char *p, size_t rlen) {
 #endif
 
 #ifdef FX_KIT_CONF
-/* the value of KEY= in the kit file, malloc'ed, or NULL */
-static char *fx_kit_value(const char *key) {
+/* the value of KEY= in the kit file, malloc'ed, or NULL; with moved, its
+   paths under FX_ROOT put under the tree a moved binary is in */
+static char *fx_kit_value_as(const char *key, int moved) {
   FILE *f = fopen(FX_KIT_CONF, "r");
   if (!f) return NULL;
   char *line = NULL, *r = NULL;
@@ -462,7 +463,7 @@ static char *fx_kit_value(const char *key) {
   /* the kit of a binary that moved with its tree, when the tree has it (else
      the kit of the build, whose paths stay as they are): its paths under
      FX_ROOT are the same paths under that tree */
-  const char *root = fx_moved_root();
+  const char *root = moved ? fx_moved_root() : NULL;
   size_t rlen = strlen(FX_ROOT);
   if (r && root && strcmp(FX_KIT_CONF, fx_kit_conf_built) != 0) {
     FxBuf b = { 0 };
@@ -485,6 +486,38 @@ static char *fx_kit_value(const char *key) {
     }
     free(r);
     /* (an empty value, `cflags=`, stays an empty value: NULL is a kit without the name) */
+    r = b.p ? b.p : strdup("");
+  }
+#else
+  (void)moved;
+#endif
+  return r;
+}
+
+static char *fx_kit_value(const char *key) { return fx_kit_value_as(key, 1); }
+
+/* The kit's compiler flags as the name of an ffi_source object takes them:
+   as the kit file has them, before a move puts them under the tree, and
+   with the root of the build (FX_ROOT) as $FX_ROOT. The flags name the
+   tree's headers, and the tree may be anywhere: a toolchain unpacked in
+   each user's home names the same object, so that an object compiled
+   once (on another machine too) serves every copy of the same release. */
+static char *fx_kit_cflags_keyed(void) {
+  char *r = fx_kit_value_as("cflags", 0);
+#ifdef FX_RELOCATABLE
+  if (r) {
+    FxBuf b = { 0 };
+    size_t rlen = strlen(FX_ROOT);
+    for (const char *p = r; *p;) {
+      if (rlen && !strncmp(p, FX_ROOT, rlen) && fx_kit_root_at(r, p, rlen)) {
+        fx_buf_add(&b, "$FX_ROOT");
+        p += rlen;
+        continue;
+      }
+      fx_buf_add(&b, (char[]){ *p, 0 });
+      p++;
+    }
+    free(r);
     r = b.p ? b.p : strdup("");
   }
 #endif
@@ -639,6 +672,7 @@ static int fx_ffi_sources_build(void) {
   }
   FxBuf flags = { 0 };
   fx_buf_add(&flags, cflags);
+  size_t flags_own = flags.n;   /* (where the flags after the kit's begin) */
   if (fx_ffi_cflags) {
     fx_buf_add(&flags, " ");
     fx_buf_add(&flags, fx_ffi_cflags);
@@ -676,9 +710,15 @@ static int fx_ffi_sources_build(void) {
 #ifdef __APPLE__
   fx_buf_add(&flags, " -undefined dynamic_lookup");
 #endif
+  /* the name: the compiler, the flags with no path of the tree in them
+     (fx_kit_cflags_keyed), the revision and the fragments -- not where the
+     tree or the program is */
+  char *keyed = fx_kit_cflags_keyed();
   uint64_t h = 14695981039346656037ULL;
   h = fx_fnv64(h, cc);
-  h = fx_fnv64(h, flags.p);
+  h = fx_fnv64(h, keyed ? keyed : cflags);
+  h = fx_fnv64(h, flags.p + flags_own);
+  free(keyed);
 #ifdef FX_SPINEL_REV
   h = fx_fnv64(h, FX_SPINEL_REV);
 #endif

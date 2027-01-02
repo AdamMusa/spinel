@@ -47,10 +47,11 @@ def moved(spinel, fluxpinel, rel, kit, tmp, name, failed, with_kit:)
   slug = name.tr(" ", "_")   # (the compiler's path is the kit's as written: no space in it)
   log = File.join(tmp, "#{slug}.cc.log")
   if with_kit
-    cc = File.join(tmp, "#{slug}.cc.sh")
+    # (one compiler for every tree, which writes down where FX_CC_LOG says: the object's name takes the compiler)
+    cc = File.join(tmp, "cc.sh")
     conf = File.read(kit)
     real_cc = conf[/^cc=(.*)$/, 1].to_s
-    File.write(cc, "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '#{log}'\nexec #{real_cc} \"$@\"\n")
+    File.write(cc, "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$FX_CC_LOG\"\nexec #{real_cc} \"$@\"\n")
     File.chmod(0o755, cc)
     # (a path that holds the checkout's letters inside it is no path of the checkout: it stays as it is)
     conf = conf.sub(/^cflags=(.*)$/) { "cflags=#{$1} -I/nonexistent#{spinel}/include -I/toolchains-I#{spinel}/include" }
@@ -68,7 +69,7 @@ def moved(spinel, fluxpinel, rel, kit, tmp, name, failed, with_kit:)
     end
     p Moved.moved_twice(21)
   RUBY
-  env = { "FLUXPINEL_CACHE" => File.join(tmp, "#{slug}.cache") }
+  env = { "FLUXPINEL_CACHE" => File.join(tmp, "#{slug}.cache"), "FX_CC_LOG" => log }
   out, err, st = Open3.capture3(env, exe, "--disable-gems", "-e", program, chdir: tmp)
   lines = out.lines.map(&:chomp)
   failed << "#{name}: status #{st.exitstatus}: #{err.strip}" unless st.success?
@@ -96,9 +97,14 @@ Dir.mktmpdir("fx-relocate") do |tmp|
   moved(spinel, fluxpinel, rel, kit, tmp, "tree", failed, with_kit: true)
   moved(spinel, fluxpinel, rel, kit, tmp, "spinel copy", failed, with_kit: true)
   moved(spinel, fluxpinel, rel, kit, tmp, "nokit", failed, with_kit: false)
+  # the two trees with the kit compiled the same fragment under the same name: the name holds no path of the tree
+  objs = %w[tree spinel_copy].map { |slug| Dir.children(File.join(tmp, "#{slug}.cache")).grep(/\A\h{16}\.(so|dylib|dll)\z/).sort }
+  if objs[0].empty? || objs[0] != objs[1]
+    failed << "the object of an ffi_source is named after the tree: #{objs[0].inspect} (tree) vs #{objs[1].inspect} (spinel copy)"
+  end
 end
 if failed.empty?
-  puts "ok a moved Fluxpinel reads its tree (with the kit, with a space in its path, and without the kit)"
+  puts "ok a moved Fluxpinel reads its tree (with the kit, with a space in its path, and without the kit), and names an ffi_source's object the same in each"
 else
   failed.each { |f| puts "NG #{f}" }
   exit 1
